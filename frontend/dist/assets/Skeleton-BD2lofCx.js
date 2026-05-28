@@ -1,0 +1,1 @@
+import{_ as s}from"./index-d8DOcVve.js";function r({className:e="h-20"}){return s.jsx("div",{className:`animate-pulse rounded-md bg-slate-200 dark:bg-slate-800 ${e}`})}function o({rows:e=8}){return s.jsx("div",{className:"space-y-2",children:Array.from({length:e}).map((t,a)=>s.jsx(r,{className:"h-10"},a))})}export{r as S,o as a};

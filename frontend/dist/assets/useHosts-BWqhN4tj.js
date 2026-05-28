@@ -1,0 +1,1 @@
+import{_ as s,aa as r,y as t}from"./index-d8DOcVve.js";function a({active:e}){return s.jsx("span",{className:`inline-block h-2.5 w-2.5 rounded-full ${e?"bg-green-500":"bg-red-500"}`})}function u(){return r({queryKey:["hosts"],queryFn:t,staleTime:3e4,refetchInterval:3e4})}export{a as L,u};

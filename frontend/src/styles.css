@@ -1,0 +1,97 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #f9fafb;
+  color: #111827;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: var(--font-size-base, 0.875rem);
+}
+
+.dark body {
+  background: #030712;
+  color: #f3f4f6;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+input:not([type="checkbox"]),
+select,
+textarea {
+  background-color: #ffffff;
+  border-color: #d1d5db;
+  color: #111827;
+}
+
+.dark input:not([type="checkbox"]),
+.dark select,
+.dark textarea {
+  background-color: #1f2937 !important;
+  border-color: #4b5563 !important;
+  color: #f3f4f6 !important;
+  color-scheme: dark;
+}
+
+.dark .bg-white {
+  background-color: #111827 !important;
+}
+
+.dark .bg-panel {
+  background-color: #1f2937 !important;
+}
+
+.dark .border-line {
+  border-color: #374151 !important;
+}
+
+.dark .text-slate-500,
+.dark .text-gray-500 {
+  color: #9ca3af !important;
+}
+
+.dark .text-slate-600,
+.dark .text-gray-600 {
+  color: #d1d5db !important;
+}
+
+.dark .recharts-text {
+  fill: #94a3b8 !important;
+}
+
+.dark .recharts-cartesian-grid line {
+  stroke: #1e293b !important;
+}
+
+.dark .recharts-legend-item-text {
+  color: #94a3b8 !important;
+}
+
+[data-density="compact"] table td,
+[data-density="compact"] table th {
+  padding: 4px 8px !important;
+  font-size: 0.75rem !important;
+}
+
+[data-density="normal"] table td,
+[data-density="normal"] table th {
+  padding: 8px 12px !important;
+  font-size: 0.875rem !important;
+}
+
+[data-density="comfortable"] table td,
+[data-density="comfortable"] table th {
+  padding: 12px 16px !important;
+  font-size: 0.875rem !important;
+}
