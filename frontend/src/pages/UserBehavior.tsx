@@ -1,11 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type React from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { Eye, RefreshCw, RotateCcw, Save, Search, Star } from 'lucide-react';
-import { getKnownUsers, getLogs, getUserProfile, getUserProfiles, resetUserScore, saveUserNormalActivities, setUserWatchlist } from '../lib/api';
+import { Brain, Eye, RefreshCw, RotateCcw, Save, Search, Star } from 'lucide-react';
+import { getKnownUsers, getLogs, getMlUserHistory, getUserProfile, getUserProfiles, resetUserScore, saveUserNormalActivities, setUserWatchlist } from '../lib/api';
 import { SkeletonRows } from '../components/common/Skeleton';
 import { formatKigali } from '../lib/timeUtils';
+import TruncatedCell from '../components/common/TruncatedCell';
 
 const riskClasses: Record<string, string> = {
   low: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',
@@ -22,6 +23,7 @@ export default function UserBehavior() {
   const [tab, setTab] = useState('Overview');
   const [search, setSearch] = useState('');
   const [draft, setDraft] = useState<any | null>(null);
+  const [textDraft, setTextDraft] = useState<Record<string, string>>({});
   const qc = useQueryClient();
   const users = useQuery({ queryKey: ['users-list'], queryFn: getKnownUsers, refetchInterval: 60_000, staleTime: 60_000 });
   const profiles = useQuery({ queryKey: ['user-profiles'], queryFn: getUserProfiles, refetchInterval: 60_000, staleTime: 60_000 });
@@ -30,6 +32,7 @@ export default function UserBehavior() {
   const selected = selectedUser || rows[0]?.username || '';
   const profile = useQuery({ queryKey: ['user-profile', selected], queryFn: () => getUserProfile(selected), enabled: selected.length > 0, staleTime: 30_000 });
   const logs = useQuery({ queryKey: ['user-logs', selected], queryFn: () => getLogs({ username: selected, page_size: 200, time_from: new Date(Date.now() - 86_400_000).toISOString(), show_system_events: true }), enabled: selected.length > 0, staleTime: 30_000 });
+  const mlHistory = useQuery({ queryKey: ['ml-history', selected], queryFn: () => getMlUserHistory(selected), enabled: selected.length > 0, staleTime: 60_000 });
   const watch = useMutation({ mutationFn: () => setUserWatchlist(selected, !profile.data?.is_on_watchlist), onSuccess: () => { qc.invalidateQueries({ queryKey: ['user-profile', selected] }); qc.invalidateQueries({ queryKey: ['user-profiles'] }); } });
   const reset = useMutation({ mutationFn: () => resetUserScore(selected), onSuccess: () => { qc.invalidateQueries({ queryKey: ['user-profile', selected] }); qc.invalidateQueries({ queryKey: ['user-profiles'] }); } });
   const saveNormal = useMutation({ mutationFn: (payload: any) => saveUserNormalActivities(selected, payload), onSuccess: () => { qc.invalidateQueries({ queryKey: ['user-profile', selected] }); setDraft(null); } });
@@ -52,8 +55,18 @@ export default function UserBehavior() {
   const domains = usualDomains.slice(0, 10);
   const timeline = logs.data?.logs || [];
 
+  useEffect(() => {
+    setTextDraft({});
+    setDraft(null);
+  }, [selected]);
+
   function updateNormal(key: string, value: unknown) {
     setDraft({ ...normal, [key]: value });
+  }
+
+  function updateTextField(key: string, value: string) {
+    setTextDraft((current) => ({ ...current, [key]: value }));
+    updateNormal(key, toList(value));
   }
 
   return (
@@ -101,7 +114,7 @@ export default function UserBehavior() {
             <Panel title="Risk Reasons"><List items={riskReasons.length ? riskReasons : ['No elevated risk reasons recorded.']} /></Panel>
             <Panel title="Admin Normal Baseline"><List items={[`Apps: ${fromList(normal.applications) || '-'}`, `Domains: ${fromList(normal.domains) || '-'}`, `Hours: ${normal.login_hours?.start ?? 8}:00-${normal.login_hours?.end ?? 18}:00`, `Notes: ${normal.notes || '-'}`]} /></Panel>
           </div>}
-          {tab === 'Timeline' && <Panel title="Activity Timeline"><div className="space-y-2 text-sm">{logs.isLoading ? <SkeletonRows /> : timeline.map((event: any) => <div key={`${event.timestamp}-${event.description}`} className="rounded border border-line p-2 dark:border-darkLine"><div className="text-xs text-slate-500">{formatKigali(event.timestamp)} | {event.event_type ?? '-'}</div><div>{event.description ?? '-'}</div></div>)}</div></Panel>}
+          {tab === 'Timeline' && <Panel title="Activity Timeline"><div className="space-y-2 text-sm">{logs.isLoading ? <SkeletonRows /> : timeline.map((event: any) => <div key={`${event.timestamp}-${event.description}`} className="rounded border border-line p-2 dark:border-darkLine"><div className="text-xs text-slate-500">{formatKigali(event.timestamp)} | {event.event_type ?? '-'}</div><div><TruncatedCell value={event.description ?? '-'} maxLen={60} /></div></div>)}</div></Panel>}
           {tab === 'Baseline' && <div className="mt-4 grid gap-4 xl:grid-cols-2">
             <Panel title="Login Hours"><ResponsiveContainer width="100%" height={220}><BarChart data={loginHours}><XAxis dataKey="hour" /><YAxis /><Tooltip /><Bar dataKey="count" fill="#2563eb" /></BarChart></ResponsiveContainer></Panel>
             <Panel title="Usual Applications"><ResponsiveContainer width="100%" height={220}><BarChart data={apps} layout="vertical"><XAxis type="number" /><YAxis type="category" dataKey="name" width={120} /><Tooltip /><Bar dataKey="count" fill="#16a34a" /></BarChart></ResponsiveContainer></Panel>
@@ -109,18 +122,19 @@ export default function UserBehavior() {
           </div>}
           {tab === 'Normal Activities' && <Panel title="Admin-defined Normal Activities">
             <div className="grid gap-3 md:grid-cols-2">
-              <TextList label="Normal applications" value={fromList(normal.applications)} onChange={(v) => updateNormal('applications', toList(v))} />
-              <TextList label="Normal websites/domains" value={fromList(normal.domains)} onChange={(v) => updateNormal('domains', toList(v))} />
-              <TextList label="Normal file paths" value={fromList(normal.file_paths)} onChange={(v) => updateNormal('file_paths', toList(v))} />
-              <TextList label="Normal network destinations" value={fromList(normal.network_destinations)} onChange={(v) => updateNormal('network_destinations', toList(v))} />
+              <TextList label="Normal applications" value={textDraft.applications ?? fromList(normal.applications)} onChange={(v) => updateTextField('applications', v)} />
+              <TextList label="Normal websites/domains" value={textDraft.domains ?? fromList(normal.domains)} onChange={(v) => updateTextField('domains', v)} />
+              <TextList label="Normal file paths" value={textDraft.file_paths ?? fromList(normal.file_paths)} onChange={(v) => updateTextField('file_paths', v)} />
+              <TextList label="Normal network destinations" value={textDraft.network_destinations ?? fromList(normal.network_destinations)} onChange={(v) => updateTextField('network_destinations', v)} />
               <label className="text-sm">Work start hour<input type="number" min={0} max={23} className="mt-1 block w-full rounded border border-line px-3 py-2 dark:border-darkLine dark:bg-gray-800" value={normal.login_hours?.start ?? 8} onChange={(e) => updateNormal('login_hours', { ...(normal.login_hours || {}), start: Number(e.target.value) })} /></label>
               <label className="text-sm">Work end hour<input type="number" min={0} max={23} className="mt-1 block w-full rounded border border-line px-3 py-2 dark:border-darkLine dark:bg-gray-800" value={normal.login_hours?.end ?? 18} onChange={(e) => updateNormal('login_hours', { ...(normal.login_hours || {}), end: Number(e.target.value) })} /></label>
               <label className="text-sm md:col-span-2">Notes<textarea className="mt-1 block w-full rounded border border-line px-3 py-2 dark:border-darkLine dark:bg-gray-800" rows={3} value={normal.notes || ''} onChange={(e) => updateNormal('notes', e.target.value)} /></label>
             </div>
             <button className="mt-3 flex items-center gap-1 rounded bg-ink px-3 py-2 text-sm text-white" onClick={() => saveNormal.mutate(normal)}><Save size={14} /> Save normal activities</button>
           </Panel>}
-          {tab === 'Risk' && <Panel title="Risk Breakdown"><List items={riskReasons.length ? riskReasons : ['No risk reasons recorded.']} /><div className="mt-3 font-medium">Total: {riskScore}/100</div></Panel>}
-          {tab === 'Alerts' && <Panel title="Alert History"><div className="overflow-x-auto"><table className="min-w-[800px] w-full text-left text-sm"><thead><tr>{['Severity', 'Rule', 'Status', 'Triggered', 'Description'].map((h) => <th key={h} className="border-b border-line p-2 dark:border-darkLine">{h}</th>)}</tr></thead><tbody>{(data?.alerts || []).map((alert: any) => <tr key={alert.alert_id || alert.id} className="border-b border-line dark:border-darkLine"><td className="p-2">{alert.severity ?? '-'}</td><td className="p-2">{alert.rule_name ?? '-'}</td><td className="p-2">{alert.status ?? '-'}</td><td className="p-2">{formatKigali(alert.triggered_at)}</td><td className="p-2">{alert.description ?? '-'}</td></tr>)}</tbody></table></div></Panel>}
+          {tab === 'Risk' && <Panel title="Risk Breakdown"><List items={riskReasons.length ? riskReasons : ['No risk reasons recorded.']} /><div className="mt-4 rounded-md border border-purple-200 bg-purple-50 p-3 dark:border-purple-800 dark:bg-purple-950/30">{data?.ml_enabled ? <><div className="flex items-center gap-2 font-medium text-purple-700 dark:text-purple-300"><Brain size={16} /> ML Score {Number(data?.ml_score || 0).toFixed(1)}% - {data?.ml_status || 'NORMAL'}</div>{(mlHistory.data?.history || []).length > 1 && <div className="mt-3 h-44"><ResponsiveContainer width="100%" height="100%"><BarChart data={(mlHistory.data?.history || []).map((row: any, index: number) => ({ name: `${index + 1}`, score: row.ml_score }))}><XAxis dataKey="name" /><YAxis /><Tooltip /><Bar dataKey="score" fill="#7c3aed" /></BarChart></ResponsiveContainer></div>}</> : <div className="text-sm text-purple-700 dark:text-purple-300">Enable in Settings to run ML scoring for this user.</div>}</div><div className="mt-3 font-medium">Total: {riskScore}/100</div></Panel>}
+          {tab === 'Risk' && <Panel title="Risk Breakdown"><List items={riskReasons.length ? riskReasons : ['No risk reasons recorded.']} /><div className="mt-4 rounded-md border border-purple-200 bg-purple-50 p-3 dark:border-purple-800 dark:bg-purple-950/30">{data?.ml_enabled ? <><div className="flex items-center gap-2 font-medium text-purple-700 dark:text-purple-300"><Brain size={16} /> ML Score {Number(data?.ml_score || 0).toFixed(1)}% - {data?.ml_status || 'NORMAL'}</div><div className="mt-3 text-sm text-purple-800 dark:text-purple-300"><div className="mb-1 font-medium">Why the model scored this user this way</div><List items={(data?.ml_explanations || []).length ? data.ml_explanations : ['No ML explanation available yet.']} /></div>{(mlHistory.data?.history || []).length > 1 && <div className="mt-3 h-44"><ResponsiveContainer width="100%" height="100%"><BarChart data={(mlHistory.data?.history || []).map((row: any, index: number) => ({ name: `${index + 1}`, score: row.ml_score }))}><XAxis dataKey="name" /><YAxis /><Tooltip /><Bar dataKey="score" fill="#7c3aed" /></BarChart></ResponsiveContainer></div>}</> : <div className="text-sm text-purple-700 dark:text-purple-300">Enable in Settings to run ML scoring for this user.</div>}</div><div className="mt-3 font-medium">Total: {riskScore}/100</div></Panel>}
+          {tab === 'Alerts' && <Panel title="Alert History"><div className="overflow-x-auto"><table className="min-w-[800px] w-full text-left text-sm"><thead><tr>{['Severity', 'Rule', 'Status', 'Triggered', 'Description'].map((h) => <th key={h} className="border-b border-line p-2 dark:border-darkLine">{h}</th>)}</tr></thead><tbody>{(data?.alerts || []).map((alert: any) => <tr key={alert.alert_id || alert.id} className="border-b border-line dark:border-darkLine"><td className="p-2">{alert.severity ?? '-'}</td><td className="p-2">{alert.rule_name ?? '-'}</td><td className="p-2">{alert.status ?? '-'}</td><td className="p-2">{formatKigali(alert.triggered_at)}</td><td className="p-2"><TruncatedCell value={alert.description ?? '-'} maxLen={60} /></td></tr>)}</tbody></table></div></Panel>}
         </>}
       </section>
     </div>
@@ -140,5 +154,5 @@ function List({ items }: { items: string[] }) {
 }
 
 function TextList({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
-  return <label className="text-sm">{label}<input className="mt-1 block w-full rounded border border-line px-3 py-2 dark:border-darkLine dark:bg-gray-800" value={value} onChange={(e) => onChange(e.target.value)} placeholder="Comma separated" /></label>;
+  return <label className="text-sm">{label}<textarea className="mt-1 block w-full rounded border border-line px-3 py-2 dark:border-darkLine dark:bg-gray-800" rows={3} value={value} onChange={(e) => onChange(e.target.value)} placeholder="Comma separated" /></label>;
 }

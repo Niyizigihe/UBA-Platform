@@ -52,6 +52,18 @@ def profile_defaults(doc: dict | None) -> dict:
         "last_active": doc.get("last_active") or doc.get("last_seen"),
         "last_calculated": doc.get("last_calculated"),
         "alerts": doc.get("alerts") or [],
+        "ml_features": doc.get("ml_features") or {},
+        "ml_feature_names": doc.get("ml_feature_names") or [],
+        "ml_model_score": float(doc.get("ml_model_score") or 0),
+        "ml_anomaly_score": float(doc.get("ml_anomaly_score") or 0),
+        "ml_score": doc.get("ml_score"),
+        "combined_rule_score": int(doc.get("combined_rule_score") or 0),
+        "ml_score_raw": float(doc.get("ml_score_raw") or 0),
+        "ml_risk_score": int(doc.get("ml_risk_score") or 0),
+        "ml_status": doc.get("ml_status") or "NORMAL",
+        "ml_paths": doc.get("ml_paths") or {},
+        "ml_explanations": doc.get("ml_explanations") or [],
+        "ml_enabled": bool(doc.get("ml_enabled", False)),
     }
 
 
@@ -60,12 +72,36 @@ async def fallback_profiles_from_es(es: AsyncElasticsearch) -> list[dict]:
         index=get_settings().es_index_pattern,
         query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-24h"}}}]}},
         size=0,
+        runtime_mappings={
+            "uba_target_user": {
+                "type": "keyword",
+                "script": """
+                    if (doc.containsKey('winlog.event_data.TargetUserName.keyword') && !doc['winlog.event_data.TargetUserName.keyword'].empty) emit(doc['winlog.event_data.TargetUserName.keyword'].value);
+                    else if (doc.containsKey('winlog.event_data.TargetUserName') && !doc['winlog.event_data.TargetUserName'].empty) emit(doc['winlog.event_data.TargetUserName'].value);
+                """,
+            },
+            "uba_subject_user": {
+                "type": "keyword",
+                "script": """
+                    if (doc.containsKey('winlog.event_data.SubjectUserName.keyword') && !doc['winlog.event_data.SubjectUserName.keyword'].empty) emit(doc['winlog.event_data.SubjectUserName.keyword'].value);
+                    else if (doc.containsKey('winlog.event_data.SubjectUserName') && !doc['winlog.event_data.SubjectUserName'].empty) emit(doc['winlog.event_data.SubjectUserName'].value);
+                """,
+            },
+            "uba_sysmon_user": {
+                "type": "keyword",
+                "script": """
+                    if (doc.containsKey('winlog.event_data.User.keyword') && !doc['winlog.event_data.User.keyword'].empty) emit(doc['winlog.event_data.User.keyword'].value);
+                    else if (doc.containsKey('winlog.event_data.User') && !doc['winlog.event_data.User'].empty) emit(doc['winlog.event_data.User'].value);
+                """,
+            },
+        },
         aggs={
-            "target_users": {"terms": {"field": "winlog.event_data.TargetUserName.keyword", "size": 100}},
-            "subject_users": {"terms": {"field": "winlog.event_data.SubjectUserName.keyword", "size": 100}},
-            "sysmon_users": {"terms": {"field": "winlog.event_data.User.keyword", "size": 100}},
+            "target_users": {"terms": {"field": "uba_target_user", "size": 100}},
+            "subject_users": {"terms": {"field": "uba_subject_user", "size": 100}},
+            "sysmon_users": {"terms": {"field": "uba_sysmon_user", "size": 100}},
         },
     )
+    body = response.body if hasattr(response, "body") else response
     seen: dict[str, int] = {}
     skip = {
         "system", "local service", "network service", "anonymous logon", "window manager",
@@ -73,13 +109,62 @@ async def fallback_profiles_from_es(es: AsyncElasticsearch) -> list[dict]:
         "codexsandboxoffline", "codexsandboxonline", "autres", "users", "none", "-", "",
     }
     for agg in ("target_users", "subject_users", "sysmon_users"):
-        for bucket in response.get("aggregations", {}).get(agg, {}).get("buckets", []):
+        for bucket in body.get("aggregations", {}).get(agg, {}).get("buckets", []):
             raw = str(bucket.get("key") or "").split("\\")[-1].strip()
             lower = raw.lower()
             if lower in skip or lower.startswith(("dwm-", "umfd-", "s-1-5-")) or raw.endswith("$"):
                 continue
             seen[raw] = seen.get(raw, 0) + int(bucket.get("doc_count") or 0)
+    if not seen:
+        fallback = await es.search(
+            index=get_settings().es_index_pattern,
+            query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-7d"}}}]}},
+            size=2000,
+            sort=[{"@timestamp": {"order": "desc"}}],
+            source_includes=[
+                "winlog.event_data.TargetUserName",
+                "winlog.event_data.SubjectUserName",
+                "winlog.event_data.User",
+            ],
+        )
+        fallback_body = fallback.body if hasattr(fallback, "body") else fallback
+        for hit in fallback_body.get("hits", {}).get("hits", []):
+            event_data = (hit.get("_source", {}).get("winlog", {}) or {}).get("event_data", {}) or {}
+            for raw_user in (
+                event_data.get("TargetUserName"),
+                event_data.get("SubjectUserName"),
+                event_data.get("User"),
+            ):
+                raw = str(raw_user or "").split("\\")[-1].strip()
+                lower = raw.lower()
+                if lower in skip or lower.startswith(("dwm-", "umfd-", "s-1-5-")) or raw.endswith("$") or not raw:
+                    continue
+                seen[raw] = seen.get(raw, 0) + 1
     return [profile_defaults({"username": username, "events_today": count, "risk_reasons": ["Profile being built from recent ES activity."]}) for username, count in sorted(seen.items())]
+
+
+@router.get("/list")
+async def users_list(
+    mongo: Annotated[AsyncIOMotorDatabase, Depends(get_mongo)],
+    es: Annotated[AsyncElasticsearch, Depends(get_es)],
+) -> list[dict]:
+    rows: list[dict] = []
+    async for doc in mongo.user_profiles.find({}, {"username": 1, "host": 1, "events_today": 1, "event_count_today": 1, "last_active": 1, "last_calculated": 1, "risk_score": 1, "risk_level": 1}).sort("risk_score", -1):
+        rows.append(profile_defaults(doc))
+    if not rows:
+        rows = await fallback_profiles_from_es(es)
+    return [
+        {
+            "username": row.get("username", ""),
+            "host": row.get("host", ""),
+            "event_count_today": int(row.get("event_count_today") or row.get("events_today") or 0),
+            "last_seen": row.get("last_active") or row.get("last_calculated"),
+            "risk_score": int(row.get("risk_score") or 0),
+            "risk_level": row.get("risk_level") or "low",
+        }
+        for row in rows
+        if row.get("username")
+    ]
 
 
 @router.post("/login", response_model=Token)
@@ -135,11 +220,18 @@ async def user_profile(username: str, mongo: Annotated[AsyncIOMotorDatabase, Dep
             }
         },
     ]
-    events, processes, alerts = await asyncio.gather(
+    events, processes, alerts, history_domains = await asyncio.gather(
         es.count(index=get_settings().es_index_pattern, query={"bool": {"filter": filters}}),
         es.search(index=get_settings().es_index_pattern, query={"bool": {"filter": filters + [{"terms": {"winlog.event_id": [1, 4688]}}]}}, size=0, aggs={"items": {"terms": {"field": "winlog.event_data.Image.keyword", "size": 10}}}),
         mongo.alerts.find({"affected_user": username}).sort("triggered_at", -1).limit(20).to_list(length=20),
+        mongo.browser_history.aggregate([
+            {"$match": {"username": username}},
+            {"$group": {"_id": "$website", "count": {"$sum": 1}}},
+            {"$sort": {"count": -1}},
+            {"$limit": 10},
+        ]).to_list(length=10),
     )
+    app_buckets = processes.body.get("aggregations", {}).get("items", {}).get("buckets", []) if hasattr(processes, "body") else processes.get("aggregations", {}).get("items", {}).get("buckets", [])
     return profile_defaults({
         "username": username,
         "host": None,
@@ -153,9 +245,9 @@ async def user_profile(username: str, mongo: Annotated[AsyncIOMotorDatabase, Dep
         "is_on_watchlist": False,
         "normal_activities": {"applications": [], "domains": [], "login_hours": {"start": 8, "end": 18}, "file_paths": [], "network_destinations": [], "notes": ""},
         "login_hour_histogram": {str(hour): 0 for hour in range(24)},
-        "usual_applications": [{"app_name": b["key"].split("\\")[-1], "count": b["doc_count"]} for b in processes["aggregations"]["items"]["buckets"]],
-        "usual_domains": [],
-        "typical_processes": [{"process": b["key"].split("\\")[-1], "count": b["doc_count"]} for b in processes["aggregations"]["items"]["buckets"]],
+        "usual_applications": [{"app_name": b["key"].split("\\")[-1], "count": b["doc_count"]} for b in app_buckets],
+        "usual_domains": [{"domain": row.get("_id"), "count": row.get("count", 0)} for row in history_domains if row.get("_id")],
+        "typical_processes": [{"process": b["key"].split("\\")[-1], "count": b["doc_count"]} for b in app_buckets],
         "alerts": [{**{k: v for k, v in alert.items() if k != "_id"}, "id": str(alert["_id"])} for alert in alerts],
     })
 

@@ -14,8 +14,9 @@ from fastapi.responses import Response, StreamingResponse
 from config import get_settings
 from core.auth import current_user, validate_token
 from core.detection_filters import build_detection_must_not, get_cached_settings, should_hide_event
+from core.es_utils import healthy_index_pattern
 from core.event_translator import translate_event
-from core.time_utils import utc_now
+from core.time_utils import parse_any_datetime, utc_now
 from dependencies import get_es, get_mongo
 from models.log_event import LogsResponse
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -43,8 +44,43 @@ EVENT_TYPE_IDS = {
 }
 
 
+def browser_history_query(params: dict) -> dict:
+    query: dict = {}
+    if params.get("host"):
+        query["host"] = str(params["host"]).upper()
+    if params.get("username"):
+        query["username"] = params["username"]
+    time_query: dict = {}
+    if params.get("time_from"):
+        time_query["$gte"] = datetime.fromisoformat(str(params["time_from"]).replace("Z", "+00:00"))
+    else:
+        time_query["$gte"] = utc_now() - timedelta(hours=24)
+    if params.get("time_to"):
+        time_query["$lte"] = datetime.fromisoformat(str(params["time_to"]).replace("Z", "+00:00"))
+    query["visited_at"] = time_query
+    if params.get("search"):
+        q = params["search"]
+        query["$or"] = [
+            {"url": {"$regex": q, "$options": "i"}},
+            {"page_title": {"$regex": q, "$options": "i"}},
+            {"domain": {"$regex": q, "$options": "i"}},
+            {"description": {"$regex": q, "$options": "i"}},
+        ]
+    if params.get("hide_local_website_visits"):
+        query["domain"] = {"$nin": ["localhost", "127.0.0.1", "::1"]}
+    return query
+
+
 def default_time_from() -> str:
     return (utc_now() - timedelta(hours=24)).isoformat()
+
+
+def sort_logs_desc(rows: list[dict]) -> list[dict]:
+    return sorted(
+        rows,
+        key=lambda row: parse_any_datetime(row.get("timestamp")) or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
 
 
 def build_filters(params: dict) -> list[dict]:
@@ -55,7 +91,7 @@ def build_filters(params: dict) -> list[dict]:
             time_filter["range"]["@timestamp"]["lte"] = params["time_to"]
         filters.append(time_filter)
     if params.get("host"):
-        filters.append({"bool": {"should": [{"term": {"host.hostname.keyword": params["host"]}}, {"term": {"host.name.keyword": params["host"]}}, {"match_phrase": {"host.hostname": params["host"]}}, {"match_phrase": {"host.name": params["host"]}}], "minimum_should_match": 1}})
+        filters.append({"bool": {"should": [{"term": {"host.hostname.keyword": params["host"]}}, {"term": {"host.name.keyword": params["host"]}}, {"term": {"winlog.computer_name.keyword": params["host"]}}, {"match_phrase": {"host.hostname": params["host"]}}, {"match_phrase": {"host.name": params["host"]}}, {"match_phrase": {"winlog.computer_name": params["host"]}}], "minimum_should_match": 1}})
     if params.get("username"):
         filters.append({
             "bool": {
@@ -96,9 +132,10 @@ async def list_logs(
     show_system_events: bool = False,
     show_background_processes: bool = False,
     show_loopback_network: bool = False,
+    hide_local_website_visits: bool = False,
 ) -> dict:
     started = time.perf_counter()
-    size = min(last_n or max(page_size, 500), 500)
+    size = min(last_n or max(page_size * 5, 500), 2000)
     params = {
         "host": host,
         "username": username,
@@ -108,6 +145,7 @@ async def list_logs(
         "time_from": time_from.isoformat() if time_from else None,
         "time_to": time_to.isoformat() if time_to else None,
         "last_n": last_n,
+        "hide_local_website_visits": hide_local_website_visits,
     }
     settings = await get_cached_settings(mongo)
     query = {"bool": {"filter": build_filters(params), "must_not": build_detection_must_not(settings)}}
@@ -117,7 +155,7 @@ async def list_logs(
     else:
         from_value = 0
     response = await es.search(
-        index=get_settings().es_index_pattern,
+        index=await healthy_index_pattern(es, get_settings().es_index_pattern),
         query=query,
         sort=[{"@timestamp": {"order": "desc"}}, {"_shard_doc": "desc"}],
         size=size,
@@ -125,7 +163,17 @@ async def list_logs(
         source_includes=SOURCE_FIELDS,
         track_total_hits=True,
     )
-    translated = [event for hit in response["hits"]["hits"] if (event := translate_event(hit)) is not None]
+    body = response.body if hasattr(response, "body") else response
+    translated = [event for hit in body.get("hits", {}).get("hits", []) if (event := translate_event(hit)) is not None]
+    if not event_id and event_type in (None, "Website Visit"):
+        history_query = browser_history_query(params)
+        history_limit = min(page_size if not last_n else size, 500)
+        history_rows: list[dict] = []
+        async for doc in mongo.browser_history.find(history_query).sort("visited_at", -1).limit(history_limit):
+            doc.pop("_id", None)
+            doc["timestamp"] = doc.get("timestamp") or doc.get("@timestamp")
+            history_rows.append(doc)
+        translated = history_rows + translated
     visible_hidden_types = {"DNS Background", "Internal Connection", "Browser Connections", "App Network Activity"}
     if not (show_system_events or show_background_processes or show_loopback_network or event_type in visible_hidden_types):
         translated = [log for log in translated if not log.get("hidden_by_default")]
@@ -134,8 +182,16 @@ async def list_logs(
         translated = [log for log in translated if log["event_type"] == event_type]
     if severity:
         translated = [log for log in translated if log["severity"] == severity]
+    if hide_local_website_visits:
+        translated = [
+            log for log in translated
+            if str(log.get("domain") or "").lower() not in {"localhost", "127.0.0.1", "::1"}
+            and not str(log.get("url") or "").lower().startswith(("http://localhost", "https://localhost", "http://127.0.0.1", "https://127.0.0.1"))
+        ]
+    translated = sort_logs_desc(translated)
     translated = translated[:page_size if not last_n else size]
-    total = response["hits"]["total"]["value"] if isinstance(response["hits"]["total"], dict) else response["hits"]["total"]
+    hits_total = body.get("hits", {}).get("total", 0)
+    total = hits_total["value"] if isinstance(hits_total, dict) else hits_total
     return {
         "total": total,
         "page": 1 if last_n else page,
@@ -175,7 +231,7 @@ async def export_logs(
         }
         settings = await get_cached_settings(mongo)
         response = await es.search(
-            index=get_settings().es_index_pattern,
+            index=await healthy_index_pattern(es, get_settings().es_index_pattern),
             query={"bool": {"filter": build_filters(params), "must_not": build_detection_must_not(settings)}},
             sort=[{"@timestamp": {"order": "desc"}}],
             size=5000,
@@ -185,7 +241,8 @@ async def export_logs(
         fieldnames = ["timestamp", "host", "username", "event_id", "event_type", "severity", "description", "ip", "process_name", "file", "full_path"]
         writer = csv.DictWriter(output, fieldnames=fieldnames)
         writer.writeheader()
-        for hit in response["hits"]["hits"]:
+        body = response.body if hasattr(response, "body") else response
+        for hit in body.get("hits", {}).get("hits", []):
             log = translate_event(hit)
             if log is None or should_hide_event(log, settings):
                 continue

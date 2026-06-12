@@ -10,7 +10,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import Depends, FastAPI, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
-from api import alerts, analytics, auth, auth_activity, debug, files, hosts, logs, lookups, network, overview, settings, system, threats, usb, users
+from api import alerts, analytics, auth, auth_activity, debug, files, hosts, logs, lookups, ml, network, overview, settings, system, telemetry, threats, usb, users
 from config import get_settings
 from core.auth import current_user
 from core.behavior_profiler import build_behavior_profiles
@@ -34,9 +34,9 @@ async def app_lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("MongoDB: %s", cfg.mongo_uri)
     logger.info("CORS origins: %s", cfg.cors_origins)
     async with dependency_lifespan(app):
-        scheduler.add_job(run_threat_detector, "interval", args=[app], seconds=60, id="threat-detector", replace_existing=True)
-        scheduler.add_job(refresh_and_broadcast_hosts, "interval", args=[app], seconds=30, id="host-tracker", replace_existing=True)
-        scheduler.add_job(run_behavior_profiler, "interval", args=[app], seconds=300, id="behavior-profiler", replace_existing=True)
+        scheduler.add_job(run_threat_detector, "interval", args=[app], seconds=300, id="threat-detector", replace_existing=True)
+        scheduler.add_job(refresh_and_broadcast_hosts, "interval", args=[app], seconds=300, id="host-tracker", replace_existing=True)
+        scheduler.add_job(run_behavior_profiler, "interval", args=[app], seconds=900, id="behavior-profiler", replace_existing=True)
         scheduler.start()
         asyncio.create_task(initial_host_refresh(app))
         asyncio.create_task(run_behavior_profiler_once(app))
@@ -81,10 +81,12 @@ app.include_router(files.router, dependencies=protected)
 app.include_router(usb.router, dependencies=protected)
 app.include_router(auth_activity.router, dependencies=protected)
 app.include_router(analytics.router, dependencies=protected)
+app.include_router(ml.router, dependencies=protected)
 app.include_router(debug.router, dependencies=protected)
 app.include_router(system.router)
 app.include_router(auth.router)
 app.include_router(users.router)
+app.include_router(telemetry.router)
 
 
 async def refresh_and_broadcast_hosts(app: FastAPI) -> None:
@@ -98,7 +100,7 @@ async def refresh_and_broadcast_hosts(app: FastAPI) -> None:
 
 
 async def initial_host_refresh(app: FastAPI) -> None:
-    await asyncio.sleep(5)
+    await asyncio.sleep(30)
     try:
         await refresh_host_statuses(app.state.mongo, app.state.es)
         logger.info("[Startup] Initial host refresh complete")
@@ -121,7 +123,7 @@ async def run_behavior_profiler(app: FastAPI) -> None:
 
 
 async def run_behavior_profiler_once(app: FastAPI) -> None:
-    await asyncio.sleep(10)
+    await asyncio.sleep(60)
     try:
         await build_behavior_profiles(app.state.es, app.state.mongo)
         logger.info("[Startup] Initial behavior profiler run complete")

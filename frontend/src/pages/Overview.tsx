@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Line, LineChart, ResponsiveContainer } from 'recharts';
+import { Brain } from 'lucide-react';
 import ChartGrid from '../components/charts/ChartGrid';
 import HostCard from '../components/hosts/HostCard';
 import { getSparklines, getStats } from '../lib/api';
@@ -29,6 +30,7 @@ export default function Overview() {
           const pct = yesterday ? Math.round(((today - yesterday) / yesterday) * 100) : 0;
           return <div key={label} className="rounded-md border border-line bg-white p-4"><div className="text-xs text-slate-500">{label}</div><div className="mt-2 text-xl font-semibold">{typeof value === 'number' ? value.toLocaleString() : value || '-'}</div><div className={`mt-1 text-xs ${pct >= 0 ? 'text-green-600' : 'text-red-600'}`}>{pct >= 0 ? '+' : ''}{pct}% vs yesterday</div><div className="mt-2 h-10"><ResponsiveContainer width="100%" height="100%"><LineChart data={values}><Line type="monotone" dataKey="count" dot={false} stroke="#2563eb" strokeWidth={2} /></LineChart></ResponsiveContainer></div></div>;
         })}
+        {stats.data?.ml_enabled && <div className="rounded-lg border border-purple-200 bg-purple-50 p-4 dark:border-purple-800 dark:bg-purple-950/30"><div className="mb-1 flex items-center gap-2"><Brain size={16} className="text-purple-600 dark:text-purple-400" /><span className="text-sm font-medium text-purple-700 dark:text-purple-400">ML Anomalies</span></div><div className="text-2xl font-bold text-purple-700 dark:text-purple-300">{stats.data?.ml_anomaly_count ?? 0}</div><div className="mt-1 text-xs text-purple-500">users flagged by ML model</div></div>}
       </div>
       <section>
         <h2 className="mb-3 font-semibold">Host Status</h2>

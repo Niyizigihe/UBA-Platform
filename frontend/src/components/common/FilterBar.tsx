@@ -58,6 +58,7 @@ export default function FilterBar({ filters, onChange, onExport }: Props) {
           <label className="flex items-center gap-1 text-xs"><input type="checkbox" checked={filters.show_system_events === 'true'} onChange={(e) => set('show_system_events', String(e.target.checked))} /> Show system</label>
           <label className="flex items-center gap-1 text-xs"><input type="checkbox" checked={filters.show_background_processes === 'true'} onChange={(e) => set('show_background_processes', String(e.target.checked))} /> Background</label>
           <label className="flex items-center gap-1 text-xs"><input type="checkbox" checked={filters.show_loopback_network === 'true'} onChange={(e) => set('show_loopback_network', String(e.target.checked))} /> Loopback</label>
+          <label className="flex items-center gap-1 text-xs"><input type="checkbox" checked={filters.hide_local_website_visits !== 'false'} onChange={(e) => set('hide_local_website_visits', String(e.target.checked))} /> Hide localhost visits</label>
         </div>
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">

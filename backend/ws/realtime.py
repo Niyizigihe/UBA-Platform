@@ -8,9 +8,12 @@ from typing import Any
 from elasticsearch import ApiError
 from elasticsearch import AsyncElasticsearch
 from fastapi import WebSocket, WebSocketDisconnect
+from websockets.exceptions import ConnectionClosedError
 
 from config import get_settings
 from core.auth import validate_token
+from core.behavior_profiler import rescore_user_immediately
+from core.es_utils import healthy_index_pattern
 from core.detection_filters import build_detection_must_not, get_cached_settings, should_hide_event
 from core.event_translator import translate_event
 from core.host_tracker import host_cache
@@ -23,6 +26,21 @@ class ConnectionManager:
         self.active: dict[WebSocket, str | None] = {}
         self.last_pong: dict[WebSocket, datetime] = {}
         self.last_ping: dict[WebSocket, datetime] = {}
+
+    @staticmethod
+    def _event_hostname(event: dict[str, Any]) -> str:
+        raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
+        raw_host = raw.get("host", {}) if isinstance(raw.get("host"), dict) else {}
+        raw_winlog = raw.get("winlog", {}) if isinstance(raw.get("winlog"), dict) else {}
+        hostname = (
+            event.get("host")
+            or event.get("hostname")
+            or raw_host.get("hostname")
+            or raw_host.get("name")
+            or raw_winlog.get("computer_name")
+            or ""
+        )
+        return str(hostname).strip().upper()
 
     async def connect(self, websocket: WebSocket, es: AsyncElasticsearch, mongo) -> bool:
         token = websocket.query_params.get("token")
@@ -39,18 +57,24 @@ class ConnectionManager:
         try:
             settings = await get_cached_settings(mongo)
             response = await es.search(
-                index=get_settings().es_index_pattern,
+                index=await healthy_index_pattern(es, get_settings().es_index_pattern),
                 query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-24h"}}}], "must_not": build_detection_must_not(settings)}},
-                size=20,
+                size=80,
                 sort=[{"@timestamp": {"order": "desc"}}],
             )
-            events = [event for hit in reversed(response["hits"]["hits"]) if (event := translate_event(hit)) is not None and not should_hide_event(event, settings)]
+            body = response.body if hasattr(response, "body") else response
+            events = [event for hit in reversed(body.get("hits", {}).get("hits", [])) if (event := translate_event(hit)) is not None and not should_hide_event(event, settings)]
         except ApiError:
             events = []
         if events:
             await self.mark_hosts_online(mongo, events)
             self.active[websocket] = events[-1]["timestamp"]
-        await websocket.send_json({"type": "events", "data": events, "count": len(events), "ts": kigali_iso(utc_now())})
+        try:
+            await websocket.send_json({"type": "events", "data": events, "count": len(events), "ts": kigali_iso(utc_now())})
+        except ConnectionClosedError:
+            logger.info("[WS] Client disconnected before receiving initial events: %s", id(websocket))
+            self.disconnect(websocket)
+            return False
         return True
 
     def disconnect(self, websocket: WebSocket) -> None:
@@ -63,18 +87,22 @@ class ConnectionManager:
         for websocket in list(self.active):
             try:
                 await websocket.send_json(message)
+            except ConnectionClosedError:
+                logger.info("[WS] Client %s closed connection during broadcast", id(websocket))
+                self.disconnect(websocket)
             except Exception:
                 logger.exception("[WS] Error on client %s while broadcasting", id(websocket))
                 self.disconnect(websocket)
 
-    async def mark_hosts_online(self, mongo, events: list[dict[str, Any]]) -> None:
+    async def mark_hosts_online(self, mongo, events: list[dict[str, Any]]) -> list[str]:
         now = utc_now()
+        new_hosts: list[str] = []
         for event in events:
-            hostname = str(event.get("host") or "").upper()
+            hostname = self._event_hostname(event)
             if not hostname:
                 continue
             last_seen = parse_any_datetime(event.get("timestamp")) or now
-            await mongo.hosts.update_one(
+            result = await mongo.hosts.update_one(
                 {"hostname": hostname},
                 {
                     "$setOnInsert": {"first_seen": last_seen},
@@ -82,7 +110,10 @@ class ConnectionManager:
                 },
                 upsert=True,
             )
+            if result.upserted_id is not None:
+                new_hosts.append(hostname)
         host_cache.clear()
+        return new_hosts
 
     async def broadcast_loop(self, es: AsyncElasticsearch, mongo) -> None:
         while True:
@@ -100,23 +131,39 @@ class ConnectionManager:
                     if last_ts:
                         filters = [{"range": {"@timestamp": {"gt": last_ts}}}]
                     settings = await get_cached_settings(mongo)
-                    response = await es.search(index=get_settings().es_index_pattern, query={"bool": {"filter": filters, "must_not": build_detection_must_not(settings)}}, size=100, sort=[{"@timestamp": {"order": "asc"}}])
-                    hits = response["hits"]["hits"]
+                    response = await es.search(
+                        index=await healthy_index_pattern(es, get_settings().es_index_pattern),
+                        query={"bool": {"filter": filters, "must_not": build_detection_must_not(settings)}},
+                        size=500,
+                        sort=[{"@timestamp": {"order": "asc"}}],
+                    )
+                    body = response.body if hasattr(response, "body") else response
+                    hits = body.get("hits", {}).get("hits", [])
                     if hits:
                         events = [event for hit in hits if (event := translate_event(hit)) is not None and not should_hide_event(event, settings)]
                         if not events:
                             await websocket.send_json({"type": "heartbeat", "data": [], "count": 0, "ts": kigali_iso(now)})
                             continue
-                        await self.mark_hosts_online(mongo, events)
+                        if settings.get("ml_enabled", False):
+                            for event in events:
+                                if event.get("severity") in ("high", "critical"):
+                                    username = str(event.get("username") or "").strip()
+                                    if username and username.lower() not in {"system", "(system)"}:
+                                        asyncio.create_task(rescore_user_immediately(username, es, mongo))
+                        new_hosts = await self.mark_hosts_online(mongo, events)
                         self.active[websocket] = events[-1]["timestamp"]
-                        await websocket.send_json({"type": "events", "data": events, "count": len(events), "skipped_count": max(0, response["hits"]["total"]["value"] - 100) if isinstance(response["hits"]["total"], dict) else 0, "ts": kigali_iso(now)})
+                        total_hits = body.get("hits", {}).get("total", 0)
+                        total_value = total_hits.get("value", 0) if isinstance(total_hits, dict) else int(total_hits or 0)
+                        await websocket.send_json({"type": "events", "data": events, "count": len(events), "skipped_count": max(0, total_value - len(events)), "ts": kigali_iso(now)})
+                        for hostname in new_hosts:
+                            await self.broadcast({"type": "host_status_change", "host": hostname, "status": "online", "is_new": True, "ts": kigali_iso(now)})
                         logger.info("[WS] Broadcast: %s events to %s clients", len(events), len(self.active))
                     else:
                         await websocket.send_json({"type": "heartbeat", "data": [], "count": 0, "ts": kigali_iso(now)})
                 except ApiError:
                     await websocket.send_json({"type": "heartbeat", "data": [], "count": 0, "ts": kigali_iso(now)})
-                except WebSocketDisconnect:
-                    logger.info("[WS] Client disconnected: %s | Reason: websocket disconnect during broadcast", id(websocket))
+                except (WebSocketDisconnect, ConnectionClosedError):
+                    logger.info("[WS] Client disconnected: %s | Reason: websocket disconnect during broadcast loop", id(websocket))
                     self.disconnect(websocket)
                 except Exception as exc:
                     logger.error("[WS] Broadcast error on client %s: %s", id(websocket), exc)

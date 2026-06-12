@@ -10,6 +10,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from config import get_settings
 from core.cache import TTLCache
+from core.es_utils import healthy_index_pattern
 from core.event_translator import EVENT_TYPE_BY_ID
 from core.time_utils import make_aware, parse_utc, utc_now
 
@@ -99,32 +100,167 @@ async def refresh_host_statuses(mongo: AsyncIOMotorDatabase, es: AsyncElasticsea
     today = now.date().isoformat()
     previous = {doc.get("hostname"): doc async for doc in mongo.hosts.find({})}
     changed: list[dict[str, Any]] = []
-    response = await es.search(
-        index=settings.es_index_pattern,
-        size=0,
-        query={"range": {"@timestamp": {"gte": "now-24h"}}},
-        aggs={
-            "by_host": {
-                "terms": {"field": "host.hostname.keyword", "size": 1000, "missing": "unknown-host"},
-                "aggs": {
-                    "last_seen": {"max": {"field": "@timestamp"}},
-                    "first_seen": {"min": {"field": "@timestamp"}},
-                    "events_today": {"filter": {"range": {"@timestamp": {"gte": "now/d"}}}},
-                    "event_types": {"terms": {"field": "winlog.event_id.keyword", "size": 20}},
-                    "top_users": {"terms": {"field": "winlog.event_data.SubjectUserName.keyword", "size": 10, "missing": "unknown"}},
-                    "top_processes": {"terms": {"field": "winlog.event_data.Image.keyword", "size": 10, "missing": "unknown"}},
-                    "latest": {
-                        "top_hits": {
-                            "size": 1,
-                            "sort": [{"@timestamp": {"order": "desc"}}],
-                            "_source": {"includes": ["@timestamp", "host", "agent"]},
-                        }
+    index = await healthy_index_pattern(es, settings.es_index_pattern)
+    try:
+        response = await es.search(
+            index=index,
+            size=0,
+            query={"range": {"@timestamp": {"gte": "now-24h"}}},
+            runtime_mappings={
+            "uba_host": {
+                "type": "keyword",
+                "script": """
+                    if (doc.containsKey('host.hostname.keyword') && !doc['host.hostname.keyword'].empty) emit(doc['host.hostname.keyword'].value);
+                    else if (doc.containsKey('host.name.keyword') && !doc['host.name.keyword'].empty) emit(doc['host.name.keyword'].value);
+                    else if (doc.containsKey('winlog.computer_name.keyword') && !doc['winlog.computer_name.keyword'].empty) emit(doc['winlog.computer_name.keyword'].value);
+                """,
+            }
+            ,
+            "uba_event_id": {
+                "type": "keyword",
+                "script": """
+                    if (doc.containsKey('winlog.event_id') && !doc['winlog.event_id'].empty) emit(doc['winlog.event_id'].value.toString());
+                """,
+            },
+            "uba_subject_user": {
+                "type": "keyword",
+                "script": """
+                    if (doc.containsKey('winlog.event_data.SubjectUserName.keyword') && !doc['winlog.event_data.SubjectUserName.keyword'].empty) emit(doc['winlog.event_data.SubjectUserName.keyword'].value);
+                    else if (doc.containsKey('winlog.event_data.TargetUserName.keyword') && !doc['winlog.event_data.TargetUserName.keyword'].empty) emit(doc['winlog.event_data.TargetUserName.keyword'].value);
+                    else if (doc.containsKey('winlog.event_data.User.keyword') && !doc['winlog.event_data.User.keyword'].empty) emit(doc['winlog.event_data.User.keyword'].value);
+                """,
+            },
+            "uba_process": {
+                "type": "keyword",
+                "script": """
+                    if (doc.containsKey('winlog.event_data.Image.keyword') && !doc['winlog.event_data.Image.keyword'].empty) emit(doc['winlog.event_data.Image.keyword'].value);
+                    else if (doc.containsKey('process.executable.keyword') && !doc['process.executable.keyword'].empty) emit(doc['process.executable.keyword'].value);
+                """,
+            },
+        },
+            aggs={
+                "by_host": {
+                    "terms": {"field": "uba_host", "size": 1000, "missing": "unknown-host"},
+                    "aggs": {
+                        "last_seen": {"max": {"field": "@timestamp"}},
+                        "first_seen": {"min": {"field": "@timestamp"}},
+                        "events_today": {"filter": {"range": {"@timestamp": {"gte": "now/d"}}}},
+                        "event_types": {"terms": {"field": "uba_event_id", "size": 20, "missing": "unknown"}},
+                        "top_users": {"terms": {"field": "uba_subject_user", "size": 10, "missing": "unknown"}},
+                        "top_processes": {"terms": {"field": "uba_process", "size": 10, "missing": "unknown"}},
+                        "latest": {
+                            "top_hits": {
+                                "size": 1,
+                                "sort": [{"@timestamp": {"order": "desc"}}],
+                                "_source": {"includes": ["@timestamp", "host", "agent"]},
+                            }
+                        },
                     },
+                }
+            },
+        )
+        response_body = response.body if hasattr(response, "body") else response
+    except Exception as exc:
+        logger.warning("[HostTracker] Host aggregation query failed, falling back to document scan: %s", exc)
+        response_body = {}
+    buckets = response_body.get("aggregations", {}).get("by_host", {}).get("buckets", [])
+    telemetry_rows = await mongo.browser_history.aggregate([
+        {"$match": {"visited_at": {"$gte": now - timedelta(days=30)}}},
+        {
+            "$group": {
+                "_id": "$host",
+                "last_seen": {"$max": "$visited_at"},
+                "events_today": {
+                    "$sum": {
+                        "$cond": [
+                            {"$gte": ["$visited_at", now.replace(hour=0, minute=0, second=0, microsecond=0)]},
+                            1,
+                            0,
+                        ]
+                    }
                 },
             }
         },
-    )
-    buckets = response["aggregations"]["by_host"]["buckets"]
+    ]).to_list(length=1000)
+    telemetry_by_host = {
+        str(row.get("_id") or "").upper(): {
+            "last_seen": make_aware(row.get("last_seen")),
+            "events_today": int(row.get("events_today") or 0),
+        }
+        for row in telemetry_rows
+        if row.get("_id")
+    }
+    if not buckets:
+        logger.warning("[HostTracker] No host aggregation buckets returned from ES index=%s keys=%s", index, list(response_body.keys()))
+        fallback = await es.search(
+            index=index,
+            size=1000,
+            query={"range": {"@timestamp": {"gte": "now-24h"}}},
+            sort=[{"@timestamp": {"order": "desc"}}],
+            _source=["@timestamp", "host", "agent", "winlog.event_id", "winlog.event_data.SubjectUserName", "winlog.event_data.TargetUserName", "winlog.event_data.User", "winlog.event_data.Image"],
+        )
+        grouped: dict[str, dict[str, Any]] = {}
+        for hit in fallback.body.get("hits", {}).get("hits", []):
+            src = hit.get("_source", {})
+            hostname = host_display = (
+                src.get("host", {}).get("hostname")
+                or src.get("host", {}).get("name")
+                or src.get("winlog", {}).get("computer_name")
+                or "unknown-host"
+            )
+            hostname = str(host_display).upper()
+            ts = parse_utc(src.get("@timestamp"), now)
+            bucket = grouped.setdefault(
+                hostname,
+                {
+                    "key": hostname,
+                    "doc_count": 0,
+                    "first_seen_dt": ts,
+                    "last_seen_dt": ts,
+                    "events_today_count": 0,
+                    "latest_src": src,
+                    "event_types": {},
+                    "top_users": {},
+                    "top_processes": {},
+                },
+            )
+            bucket["doc_count"] += 1
+            if ts < bucket["first_seen_dt"]:
+                bucket["first_seen_dt"] = ts
+            if ts >= bucket["last_seen_dt"]:
+                bucket["last_seen_dt"] = ts
+                bucket["latest_src"] = src
+            if ts.date() == now.date():
+                bucket["events_today_count"] += 1
+            eid = src.get("winlog", {}).get("event_id")
+            if eid not in (None, ""):
+                bucket["event_types"][str(eid)] = bucket["event_types"].get(str(eid), 0) + 1
+            username = (
+                src.get("winlog", {}).get("event_data", {}).get("SubjectUserName")
+                or src.get("winlog", {}).get("event_data", {}).get("TargetUserName")
+                or src.get("winlog", {}).get("event_data", {}).get("User")
+            )
+            if username:
+                bucket["top_users"][str(username)] = bucket["top_users"].get(str(username), 0) + 1
+            image = src.get("winlog", {}).get("event_data", {}).get("Image") or src.get("process", {}).get("executable")
+            if image:
+                bucket["top_processes"][str(image)] = bucket["top_processes"].get(str(image), 0) + 1
+        buckets = [
+            {
+                "key": bucket["key"],
+                "doc_count": bucket["doc_count"],
+                "last_seen": {"value_as_string": bucket["last_seen_dt"].isoformat()},
+                "first_seen": {"value_as_string": bucket["first_seen_dt"].isoformat()},
+                "events_today": {"doc_count": bucket["events_today_count"]},
+                "event_types": {"buckets": [{"key": key, "doc_count": value} for key, value in bucket["event_types"].items()]},
+                "top_users": {"buckets": [{"key": key, "doc_count": value} for key, value in bucket["top_users"].items()]},
+                "top_processes": {"buckets": [{"key": key, "doc_count": value} for key, value in bucket["top_processes"].items()]},
+                "latest": {"hits": {"hits": [{"_source": bucket["latest_src"]}]}},
+            }
+            for bucket in grouped.values()
+        ]
+        if not buckets and not telemetry_by_host:
+            return changed
     logger.info("[HostTracker] Found %s hosts in ES", len(buckets))
     for bucket in buckets:
         latest_hits = bucket.get("latest", {}).get("hits", {}).get("hits", [])
@@ -133,9 +269,13 @@ async def refresh_host_statuses(mongo: AsyncIOMotorDatabase, es: AsyncElasticsea
         hostname = (bucket.get("key") or system_info.get("hostname") or "unknown-host").upper()
         last_seen = parse_utc(bucket["last_seen"].get("value_as_string") or latest_src.get("@timestamp"), now)
         first_seen = parse_utc(bucket["first_seen"].get("value_as_string"), last_seen)
+        telemetry = telemetry_by_host.get(hostname, {})
+        telemetry_last_seen = telemetry.get("last_seen")
+        if telemetry_last_seen and (not last_seen or telemetry_last_seen > last_seen):
+            last_seen = telemetry_last_seen
         is_online = bool(last_seen and last_seen >= cutoff)
         status = "online" if is_online else "offline"
-        events_today = int(bucket.get("events_today", {}).get("doc_count", bucket.get("doc_count", 0)))
+        events_today = int(bucket.get("events_today", {}).get("doc_count", bucket.get("doc_count", 0))) + int(telemetry.get("events_today") or 0)
         event_breakdown = [
             {"event_id": b["key"], "event_type": EVENT_TYPE_BY_ID.get(int(b["key"]), "Other") if str(b["key"]).isdigit() else "Other", "count": b["doc_count"]}
             for b in bucket.get("event_types", {}).get("buckets", [])
@@ -183,6 +323,37 @@ async def refresh_host_statuses(mongo: AsyncIOMotorDatabase, es: AsyncElasticsea
         if old_status and old_status != status:
             changed_doc = {**previous.get(hostname, {}), **update_data}
             changed.append(_public_host(changed_doc))
+        telemetry_by_host.pop(hostname, None)
+
+    for hostname, telemetry in telemetry_by_host.items():
+        last_seen = make_aware(telemetry.get("last_seen")) or now
+        status = "online" if last_seen >= cutoff else "offline"
+        previous_host = previous.get(hostname, {})
+        open_alerts_count = await mongo.alerts.count_documents({"affected_host": hostname, "status": "open"})
+        update_data = {
+            "hostname": hostname,
+            "hostname_lower": hostname.lower(),
+            "status": status,
+            "last_seen": last_seen,
+            "first_seen": previous_host.get("first_seen") or last_seen,
+            "offline_since": None if status == "online" else last_seen,
+            "events_today": int(telemetry.get("events_today") or 0),
+            f"daily_counts.{today}": int(telemetry.get("events_today") or 0),
+            "open_alerts_count": open_alerts_count,
+            "recent_alerts_count": open_alerts_count,
+            "top_event_types_today": previous_host.get("top_event_types_today", []),
+            "top_users_today": previous_host.get("top_users_today", []),
+            "top_processes_today": previous_host.get("top_processes_today", []),
+            "updated_at": now,
+        }
+        await mongo.hosts.update_one(
+            {"hostname": hostname},
+            {"$setOnInsert": {"status_timeline": []}, "$set": update_data},
+            upsert=True,
+        )
+        if previous_host.get("status") and previous_host.get("status") != status:
+            changed.append(_public_host({**previous_host, **update_data}))
+        logger.info("[HostTracker] %s: browser-history fallback last_seen=%s events_today=%s online=%s", hostname, last_seen, update_data["events_today"], status == "online")
 
     # Hosts not seen in the last 24h should not disappear; mark them offline from their last known event.
     seen = {str(bucket.get("key", "")).upper() for bucket in buckets}
@@ -208,8 +379,9 @@ async def refresh_host_statuses(mongo: AsyncIOMotorDatabase, es: AsyncElasticsea
 
 
 async def sync_hosts_from_elasticsearch(es: AsyncElasticsearch, mongo: AsyncIOMotorDatabase) -> None:
+    index = await healthy_index_pattern(es, get_settings().es_index_pattern)
     response = await es.search(
-        index=get_settings().es_index_pattern,
+        index=index,
         query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-24h"}}}]}},
         size=0,
         aggs={
@@ -234,7 +406,7 @@ async def sync_hosts_from_elasticsearch(es: AsyncElasticsearch, mongo: AsyncIOMo
     )
     now = utc_now()
     today = now.date().isoformat()
-    buckets = response["aggregations"]["hosts"]["buckets"]
+    buckets = response.body.get("aggregations", {}).get("hosts", {}).get("buckets", [])
     logger.info("[HostTracker] Found %s hosts in ES", len(buckets))
     for bucket in buckets:
         hit = bucket["latest"]["hits"]["hits"][0]["_source"]
@@ -339,3 +511,71 @@ async def get_all_hosts(mongo: AsyncIOMotorDatabase) -> list[dict[str, Any]]:
 async def get_host_status(mongo: AsyncIOMotorDatabase, hostname: str) -> dict[str, Any] | None:
     host = await mongo.hosts.find_one({"hostname": hostname})
     return _public_host(host) if host else None
+
+
+async def latest_host_presence(es: AsyncElasticsearch) -> dict[str, dict[str, Any]]:
+    now = utc_now()
+    index = await healthy_index_pattern(es, get_settings().es_index_pattern)
+    try:
+        response = await es.search(
+            index=index,
+            size=0,
+            query={"range": {"@timestamp": {"gte": "now-24h"}}},
+            runtime_mappings={
+            "uba_host": {
+                "type": "keyword",
+                "script": """
+                    if (doc.containsKey('host.hostname.keyword') && !doc['host.hostname.keyword'].empty) emit(doc['host.hostname.keyword'].value);
+                    else if (doc.containsKey('host.name.keyword') && !doc['host.name.keyword'].empty) emit(doc['host.name.keyword'].value);
+                    else if (doc.containsKey('winlog.computer_name.keyword') && !doc['winlog.computer_name.keyword'].empty) emit(doc['winlog.computer_name.keyword'].value);
+                """,
+            }
+        },
+            aggs={
+                "hosts": {
+                    "terms": {"field": "uba_host", "size": 1000, "missing": "unknown-host"},
+                    "aggs": {
+                        "last_seen": {"max": {"field": "@timestamp"}},
+                        "events_today": {"filter": {"range": {"@timestamp": {"gte": "now/d"}}}},
+                    },
+                }
+            },
+        )
+        body = response.body if hasattr(response, "body") else response
+    except Exception as exc:
+        logger.warning("[HostTracker] latest_host_presence aggregation failed, using fallback scan: %s", exc)
+        body = {}
+    buckets = body.get("aggregations", {}).get("hosts", {}).get("buckets", [])
+    if not buckets:
+        fallback = await es.search(
+            index=index,
+            size=1000,
+            query={"range": {"@timestamp": {"gte": "now-24h"}}},
+            sort=[{"@timestamp": {"order": "desc"}}],
+            _source=["@timestamp", "host", "winlog.computer_name"],
+        )
+        presence: dict[str, dict[str, Any]] = {}
+        for hit in fallback.body.get("hits", {}).get("hits", []):
+            src = hit.get("_source", {})
+            hostname = (
+                src.get("host", {}).get("hostname")
+                or src.get("host", {}).get("name")
+                or src.get("winlog", {}).get("computer_name")
+                or "unknown-host"
+            )
+            hostname = str(hostname).upper()
+            ts = parse_utc(src.get("@timestamp"), now)
+            row = presence.setdefault(hostname, {"last_seen": ts, "events_today": 0})
+            if ts > row["last_seen"]:
+                row["last_seen"] = ts
+            if ts.date() == now.date():
+                row["events_today"] += 1
+        return presence
+    return {
+        str(bucket.get("key") or "").upper(): {
+            "last_seen": parse_utc(bucket.get("last_seen", {}).get("value_as_string"), now),
+            "events_today": int(bucket.get("events_today", {}).get("doc_count", 0)),
+        }
+        for bucket in buckets
+        if bucket.get("key")
+    }

@@ -1,17 +1,18 @@
 import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { HardDrive, Monitor, RefreshCw, Search, ShieldAlert } from 'lucide-react';
 import SeverityBadge from '../components/common/SeverityBadge';
 import { getKnownHosts, getUsbDevices, getUsbEvents, getUsbSetupStatus, getUsbTransfers } from '../lib/api';
-import { formatKigali, formatKigaliRelative } from '../lib/timeUtils';
+import { formatKigali } from '../lib/timeUtils';
 
 export default function UsbStorage() {
   const [host, setHost] = useState('');
   const [search, setSearch] = useState('');
+  const [timeRange, setTimeRange] = useState('24h');
   const hosts = useQuery({ queryKey: ['hosts-list'], queryFn: getKnownHosts, refetchInterval: 30_000 });
-  const events = useQuery({ queryKey: ['usb-events', host], queryFn: () => getUsbEvents({ host: host || undefined }), refetchInterval: 30_000 });
-  const transfers = useQuery({ queryKey: ['usb-transfers', host], queryFn: () => getUsbTransfers({ host: host || undefined }), refetchInterval: 30_000 });
-  const devices = useQuery({ queryKey: ['usb-devices'], queryFn: getUsbDevices, refetchInterval: 30_000 });
+  const events = useQuery({ queryKey: ['usb-events', host, timeRange], queryFn: () => getUsbEvents({ host: host || undefined, time_range: timeRange }), refetchInterval: 30_000, placeholderData: keepPreviousData, staleTime: 10_000 });
+  const transfers = useQuery({ queryKey: ['usb-transfers', host, timeRange], queryFn: () => getUsbTransfers({ host: host || undefined, time_range: timeRange }), refetchInterval: 30_000, placeholderData: keepPreviousData, staleTime: 10_000 });
+  const devices = useQuery({ queryKey: ['usb-devices'], queryFn: getUsbDevices, refetchInterval: 30_000, placeholderData: keepPreviousData, staleTime: 10_000 });
   const setup = useQuery({ queryKey: ['usb-setup-status'], queryFn: getUsbSetupStatus, refetchInterval: 60_000 });
   const rows = events.data || [];
   const deviceRows = devices.data || [];
@@ -33,7 +34,7 @@ export default function UsbStorage() {
       </div>
 
       <div className="grid gap-3 md:grid-cols-4">
-        <Card label="USB Connections Today" value={rows.length} />
+        <Card label={`USB Connections (${timeRange})`} value={rows.length} />
         <Card label="Files Transferred" value={transferRows.reduce((sum: number, r: any) => sum + Number(r.files_transferred || 0), 0)} />
         <Card label="Unique Devices" value={deviceRows.length} />
         <Card label="Potential Exfiltrations" value={potentialExfil} danger={potentialExfil > 0} />
@@ -53,6 +54,14 @@ export default function UsbStorage() {
           <option value="">All Hosts</option>
           {(hosts.data || []).map((h: any) => <option key={h.hostname} value={h.hostname}>{h.status === 'online' ? 'Online' : 'Offline'} - {h.hostname}</option>)}
         </select>
+        <select value={timeRange} onChange={(e) => setTimeRange(e.target.value)} className="rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100">
+          <option value="15m">Last 15 min</option>
+          <option value="1h">Last 1 hour</option>
+          <option value="6h">Last 6 hours</option>
+          <option value="24h">Last 24 hours</option>
+          <option value="7d">Last 7 days</option>
+          <option value="30d">Last 30 days</option>
+        </select>
         <div className="relative min-w-[220px] flex-1">
           <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
           <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search USB events..." className="w-full rounded-md border border-gray-300 bg-white py-2 pl-8 pr-3 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100" />
@@ -67,20 +76,30 @@ export default function UsbStorage() {
           </div>
         )}
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[1100px] text-left text-sm">
+          <table data-uba-table className="w-full min-w-[1100px] text-left text-sm">
+            <colgroup>
+              <col style={{ width: '170px' }} />
+              <col style={{ width: '140px' }} />
+              <col style={{ width: '140px' }} />
+              <col style={{ width: '220px' }} />
+              <col style={{ width: '120px' }} />
+              <col style={{ width: '130px' }} />
+              <col style={{ width: '260px' }} />
+              <col style={{ width: '110px' }} />
+            </colgroup>
             <thead className="sticky top-0 z-10 border-b border-gray-200 bg-gray-50 dark:border-gray-700 dark:bg-gray-800">
               <tr>{['Time', 'Host', 'User', 'Device Name', 'Device Type', 'Class', 'Instance ID', 'Severity'].map((h) => <th key={h} className="px-4 py-3 text-xs font-semibold uppercase text-gray-600 dark:text-gray-400">{h}</th>)}</tr>
             </thead>
             <tbody>
               {filtered.map((row: any, i: number) => (
                 <tr key={`${row.timestamp}-${i}`} className="border-b border-gray-100 dark:border-gray-800">
-                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100" title={formatKigali(row.timestamp)}>{formatKigaliRelative(row.timestamp)}</td>
-                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100">{row.host}</td>
-                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100">{row.username}</td>
-                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100">{row.device_name || '-'}</td>
-                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100">{row.device_type || '-'}</td>
-                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100">{row.device_class || '-'}</td>
-                  <td className="max-w-[280px] truncate px-4 py-2 text-gray-900 dark:text-gray-100" title={row.device_instance_id}>{row.device_instance_id || '-'}</td>
+                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100" title={formatKigali(row.timestamp)}>{formatKigali(row.timestamp)}</td>
+                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={row.host}>{row.host}</span></td>
+                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={row.username}>{row.username}</span></td>
+                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={row.device_name || '-'}>{row.device_name || '-'}</span></td>
+                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={row.device_type || '-'}>{row.device_type || '-'}</span></td>
+                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={row.device_class || '-'}>{row.device_class || '-'}</span></td>
+                  <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={row.device_instance_id || '-'}>{row.device_instance_id || '-'}</span></td>
                   <td className="px-4 py-2"><SeverityBadge severity={row.severity || 'medium'} /></td>
                 </tr>
               ))}
@@ -90,7 +109,40 @@ export default function UsbStorage() {
       </section>
 
       <Table title="File Transfer Analysis" headers={['Time', 'Host', 'User', 'Device', 'Files', 'Severity', 'Description']} rows={transferRows.map((r: any) => [formatKigali(r.timestamp), r.host, r.username, r.device_name || '-', r.files_transferred || 0, <SeverityBadge severity={r.severity || 'medium'} />, r.description])} />
-      <Table title="Device History" headers={['Device ID', 'Device Name', 'First Seen', 'Last Seen', 'Times Connected', 'Hosts Used On', 'Users']} rows={deviceRows.map((d: any) => [d.device_instance_id, d.device_name || '-', formatKigali(d.first_seen), formatKigali(d.last_seen), d.times_connected || 0, (d.hosts || []).join(', '), (d.users || []).join(', ')])} />
+      <section className="rounded-md border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
+        <h2 className="mb-3 font-medium text-gray-900 dark:text-gray-100">Device History</h2>
+        <div className="overflow-x-auto">
+          <table data-uba-table className="w-full min-w-[900px] text-left text-sm">
+            <colgroup>
+              <col style={{ width: '180px' }} />
+              <col style={{ width: '160px' }} />
+              <col style={{ width: '160px' }} />
+              <col style={{ width: '80px' }} />
+              <col style={{ width: '180px' }} />
+              <col style={{ width: '160px' }} />
+            </colgroup>
+            <thead className="sticky top-0 z-10 border-b border-gray-200 bg-gray-50 dark:border-gray-700 dark:bg-gray-800">
+              <tr>{['Device Name', 'First Seen', 'Last Seen', 'Connections', 'Hosts', 'Users'].map((h) => <th key={h} className="px-4 py-3 text-xs font-semibold uppercase text-gray-600 dark:text-gray-400">{h}</th>)}</tr>
+            </thead>
+            <tbody>
+              {deviceRows.map((d: any, i: number) => (
+                <tr key={i} className="border-b border-gray-100 dark:border-gray-800">
+                  <td className="px-4 py-2">
+                    <span className="font-medium text-gray-900 dark:text-gray-100">{d.device_name || 'Unknown Device'}</span>
+                    {d.device_instance_id && <div className="text-xs text-gray-400 truncate max-w-[160px]" title={d.device_instance_id}>{d.device_instance_id}</div>}
+                  </td>
+                  <td className="px-4 py-2 text-gray-700 dark:text-gray-300">{formatKigali(d.first_seen)}</td>
+                  <td className="px-4 py-2 text-gray-700 dark:text-gray-300">{formatKigali(d.last_seen)}</td>
+                  <td className="px-4 py-2 text-center font-semibold text-gray-900 dark:text-gray-100">{d.times_connected || 0}</td>
+                  <td className="px-4 py-2 text-gray-700 dark:text-gray-300">{(d.hosts || []).filter(Boolean).join(', ') || '-'}</td>
+                  <td className="px-4 py-2 text-gray-700 dark:text-gray-300">{(d.users || []).filter(Boolean).join(', ') || '-'}</td>
+                </tr>
+              ))}
+              {deviceRows.length === 0 && <tr><td colSpan={6} className="px-4 py-6 text-center text-sm text-gray-500">No device history recorded yet.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   );
 }
@@ -104,11 +156,11 @@ function Table({ title, headers, rows }: { title: string; headers: string[]; row
     <section className="rounded-md border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
       <h2 className="mb-3 font-medium text-gray-900 dark:text-gray-100">{title}</h2>
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[1000px] text-left text-sm">
+        <table data-uba-table className="w-full min-w-[1000px] text-left text-sm">
           <thead className="sticky top-0 z-10 border-b border-gray-200 bg-gray-50 dark:border-gray-700 dark:bg-gray-800">
             <tr>{headers.map((h) => <th key={h} className="px-4 py-3 text-xs font-semibold uppercase text-gray-600 dark:text-gray-400">{h}</th>)}</tr>
           </thead>
-          <tbody>{rows.map((row, i) => <tr key={i} className="border-b border-gray-100 dark:border-gray-800">{row.map((cell, c) => <td key={c} className="px-4 py-2 text-gray-900 dark:text-gray-100">{cell}</td>)}</tr>)}</tbody>
+          <tbody>{rows.map((row, i) => <tr key={i} className="border-b border-gray-100 dark:border-gray-800">{row.map((cell, c) => <td key={c} className="px-4 py-2 text-gray-900 dark:text-gray-100">{typeof cell === 'string' || typeof cell === 'number' ? <span className="uba-cell" title={String(cell)}>{String(cell)}</span> : cell}</td>)}</tr>)}</tbody>
         </table>
       </div>
     </section>

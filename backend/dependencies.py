@@ -82,6 +82,24 @@ async def ensure_elasticsearch_assets(es: AsyncElasticsearch) -> None:
             },
         },
     )
+    try:
+        rows = await es.cat.indices(index="winlogbeat-*", format="json")
+        for row in rows.body:
+            index_name = row.get("index")
+            if not index_name or row.get("status") != "open":
+                continue
+            try:
+                await es.indices.put_settings(
+                    index=index_name,
+                    settings={
+                        "index.number_of_replicas": 0,
+                        "index.blocks.read_only_allow_delete": False,
+                    },
+                )
+            except Exception as exc:
+                logger.warning("Could not normalize Elasticsearch settings for %s: %s", index_name, exc)
+    except Exception as exc:
+        logger.warning("Could not inspect existing winlogbeat indices: %s", exc)
 
 
 @asynccontextmanager
@@ -92,7 +110,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         basic_auth=(settings.es_user, settings.es_password),
         retry_on_timeout=True,
         max_retries=3,
-        request_timeout=20,
+        request_timeout=300,
     )
     mongo_client = AsyncIOMotorClient(settings.mongo_uri)
     mongo = mongo_client[settings.mongo_db]
@@ -111,6 +129,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await mongo.users.create_index("username", unique=True)
     await mongo.alerts.create_index([("rule_name", 1), ("triggered_at", -1), ("status", 1)])
     await mongo.hosts.create_index("hostname", unique=True)
+    await mongo.browser_history.create_index([("host", 1), ("username", 1), ("@timestamp", -1)])
+    await mongo.browser_history.create_index([("host", 1), ("username", 1), ("url", 1), ("@timestamp", 1), ("browser", 1)], unique=True)
     await ensure_default_admin(mongo)
     yield
     await es.close()
@@ -141,6 +161,8 @@ def default_settings() -> dict:
         "smtp_app_password": "",
         "smtp_from": "",
         "ml_enabled": False,
+        "ml_score_weight": 30,
+        "ml_alert_threshold": 70,
         "ml_model_path": None,
         "hide_system_account_events": True,
         "hide_system_accounts": True,

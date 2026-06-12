@@ -10,6 +10,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from config import get_settings
 from core.auth import require_roles
 from core.behavior_profiler import behavior_debug_status
+from core.es_utils import healthy_index_pattern
 from core.host_tracker import _public_host
 from core.time_utils import make_aware, utc_now
 from dependencies import get_es, get_mongo
@@ -45,23 +46,34 @@ async def host_status(
             "public": _public_host(host),
         })
     es_response = await es.search(
-        index=get_settings().es_index_pattern,
+        index=await healthy_index_pattern(es, get_settings().es_index_pattern),
         query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-24h"}}}]}},
         size=0,
+        runtime_mappings={
+            "uba_host": {
+                "type": "keyword",
+                "script": """
+                    if (doc.containsKey('host.hostname.keyword') && !doc['host.hostname.keyword'].empty) emit(doc['host.hostname.keyword'].value);
+                    else if (doc.containsKey('host.name.keyword') && !doc['host.name.keyword'].empty) emit(doc['host.name.keyword'].value);
+                    else if (doc.containsKey('winlog.computer_name.keyword') && !doc['winlog.computer_name.keyword'].empty) emit(doc['winlog.computer_name.keyword'].value);
+                """,
+            }
+        },
         aggs={
             "hosts": {
-                "terms": {"field": "host.hostname.keyword", "size": 1000, "missing": "unknown-host"},
+                "terms": {"field": "uba_host", "size": 1000, "missing": "unknown-host"},
                 "aggs": {"last_seen": {"max": {"field": "@timestamp"}}},
             }
         },
     )
+    es_body = es_response.body if hasattr(es_response, "body") else es_response
     es_hosts = [
         {
-            "hostname": bucket["key"],
+            "hostname": str(bucket["key"]).upper(),
             "event_count": bucket["doc_count"],
             "last_seen": bucket["last_seen"].get("value_as_string"),
         }
-        for bucket in es_response["aggregations"]["hosts"]["buckets"]
+        for bucket in es_body.get("aggregations", {}).get("hosts", {}).get("buckets", [])
     ]
     return {"cutoff": cutoff, "mongo_hosts": mongo_hosts, "es_hosts": es_hosts}
 
@@ -72,8 +84,8 @@ async def event_count(
     _: Annotated[dict, Depends(require_roles("admin"))],
 ) -> dict:
     response = await es.search(
-        index=get_settings().es_index_pattern,
-        query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-7d"}}}]}},
+        index=await healthy_index_pattern(es, get_settings().es_index_pattern),
+        query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-24h"}}}]}},
         size=0,
         aggs={
             "events": {
@@ -92,6 +104,8 @@ async def event_count(
         },
         track_total_hits=True,
     )
-    buckets = response["aggregations"]["events"]["buckets"]
-    total = response["hits"]["total"]["value"] if isinstance(response["hits"]["total"], dict) else response["hits"]["total"]
+    body = response.body if hasattr(response, "body") else response
+    buckets = body.get("aggregations", {}).get("events", {}).get("buckets", {})
+    hits_total = body.get("hits", {}).get("total", 0)
+    total = hits_total.get("value", 0) if isinstance(hits_total, dict) else hits_total
     return {**{key: value["doc_count"] for key, value in buckets.items()}, "total_events": total}

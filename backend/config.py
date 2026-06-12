@@ -10,7 +10,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT_DIR / ".env", env_file_encoding="utf-8", extra="ignore")
 
-    es_host: str = Field(default="http://192.168.213.196:9200", alias="ES_HOST")
+    es_host: str = Field(default="http://192.168.66.196:9200", alias="ES_HOST")
     es_user: str = Field(default="elastic", alias="ES_USER")
     es_password: str = Field(default="your_password_here", alias="ES_PASSWORD")
     es_index_pattern: str = Field(default="winlogbeat-*", alias="ES_INDEX_PATTERN")
@@ -24,7 +24,8 @@ class Settings(BaseSettings):
     ws_broadcast_interval_seconds: int = Field(default=3, alias="WS_BROADCAST_INTERVAL_SECONDS")
     log_retention_days: int = Field(default=90, alias="LOG_RETENTION_DAYS")
     cache_ttl_seconds: int = Field(default=10, alias="CACHE_TTL_SECONDS")
-    host_offline_after_seconds: int = 300
+    host_offline_after_seconds: int = Field(default=600, alias="HOST_OFFLINE_AFTER_SECONDS")
+    agent_api_token: str = Field(default="", alias="AGENT_API_TOKEN")
 
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 480

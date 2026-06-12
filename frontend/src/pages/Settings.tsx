@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Brain, Download, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
-import { createDashboardUser, deleteDashboardUser, deleteSystemLogs, exportLogsUrl, getCurrentUser, getSettings, getSystemIndexInfo, getSystemStatus, listDashboardUsers, saveSettings, testEmail, updateDashboardUser } from '../lib/api';
+import { AlertCircle, Brain, CheckCircle2, Download, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
+import { createDashboardUser, deleteDashboardUser, deleteSystemLogs, exportLogsUrl, getCurrentUser, getDebugEventCount, getMlStatus, getSettings, getSystemIndexInfo, getSystemStatus, listDashboardUsers, saveSettings, testEmail, updateDashboardUser } from '../lib/api';
 import { formatKigali } from '../lib/timeUtils';
 
 export default function Settings() {
@@ -12,14 +12,44 @@ export default function Settings() {
   const indexInfo = useQuery({ queryKey: ['system-index-info'], queryFn: getSystemIndexInfo, enabled: tab === 'Data Management', staleTime: 30_000 });
   const currentUser = useQuery({ queryKey: ['auth', 'me'], queryFn: getCurrentUser });
   const users = useQuery({ queryKey: ['dashboard-users'], queryFn: listDashboardUsers, enabled: tab === 'Users & Roles' });
+  const mlStatus = useQuery({ queryKey: ['ml-status'], queryFn: getMlStatus, enabled: tab === 'System' || tab === 'Machine Learning', staleTime: 30_000 });
+  const debugCounts = useQuery({ queryKey: ['debug-event-count'], queryFn: getDebugEventCount, enabled: tab === 'System', staleTime: 15_000 });
   const save = useMutation({ mutationFn: saveSettings, onSuccess: () => qc.invalidateQueries({ queryKey: ['settings'] }) });
   const emailTest = useMutation({ mutationFn: () => testEmail() });
   const createUser = useMutation({ mutationFn: createDashboardUser, onSuccess: () => qc.invalidateQueries({ queryKey: ['dashboard-users'] }) });
   const updateUser = useMutation({ mutationFn: ({ username, payload }: any) => updateDashboardUser(username, payload), onSuccess: () => qc.invalidateQueries({ queryKey: ['dashboard-users'] }) });
   const deleteUser = useMutation({ mutationFn: deleteDashboardUser, onSuccess: () => qc.invalidateQueries({ queryKey: ['dashboard-users'] }) });
   const data = settings.data ?? {};
+  const [mlEnabled, setMlEnabled] = useState(false);
+  const [mlWeight, setMlWeight] = useState(30);
+  const [mlThreshold, setMlThreshold] = useState(70);
+  const [mlMessage, setMlMessage] = useState('');
+  useEffect(() => {
+    setMlEnabled(Boolean(data.ml_enabled ?? false));
+    setMlWeight(Number(data.ml_score_weight ?? 30));
+    setMlThreshold(Number(data.ml_alert_threshold ?? 70));
+  }, [data.ml_enabled, data.ml_score_weight, data.ml_alert_threshold]);
   const update = (key: string, value: unknown) => save.mutate({ ...data, [key]: value });
   const updateList = (key: string, value: string) => update(key, value.split(',').map((item) => item.trim()).filter(Boolean));
+  const toggleMlEnabled = async (value: boolean) => {
+    setMlEnabled(value);
+    try {
+      await saveSettings({ ml_enabled: value });
+      await qc.invalidateQueries({ queryKey: ['settings'] });
+      setMlMessage(value ? 'ML detection enabled' : 'ML detection disabled');
+    } catch {
+      setMlMessage('Failed to update setting');
+    }
+  };
+  const saveMlSettings = async () => {
+    try {
+      await saveSettings({ ml_enabled: mlEnabled, ml_score_weight: mlWeight, ml_alert_threshold: mlThreshold });
+      await qc.invalidateQueries({ queryKey: ['settings'] });
+      setMlMessage('ML settings saved');
+    } catch {
+      setMlMessage('Failed to save ML settings');
+    }
+  };
   return (
     <div className="rounded-md border border-line bg-white dark:border-darkLine dark:bg-darkCard">
       <div className="border-b border-line p-3 dark:border-darkLine">{['General', 'Threat Rules', 'Detection', 'Users & Roles', 'Notifications', 'Appearance', 'Machine Learning', 'Data Management', 'System', 'About'].map((x) => <button key={x} className={`mb-2 mr-2 rounded px-3 py-2 ${tab === x ? 'bg-ink text-white' : 'border border-line dark:border-darkLine'}`} onClick={() => setTab(x)}>{x}</button>)}</div>
@@ -65,28 +95,26 @@ export default function Settings() {
         </>}
         {tab === 'Appearance' && <div className="space-y-3 text-sm"><div>Theme: use the top-bar sun/moon toggle.</div><label>Table density<select className="mt-1 block w-full rounded border border-line px-3 py-2" defaultValue={localStorage.getItem('uba_density') || localStorage.getItem('uba_table_density') || 'normal'} onChange={(e) => { localStorage.setItem('uba_density', e.target.value); document.documentElement.setAttribute('data-density', e.target.value); }}><option value="compact">Compact</option><option value="normal">Normal</option><option value="comfortable">Comfortable</option></select></label><label>Font size<select className="mt-1 block w-full rounded border border-line px-3 py-2" defaultValue={localStorage.getItem('uba_font_size') || 'medium'} onChange={(e) => { localStorage.setItem('uba_font_size', e.target.value); document.documentElement.style.setProperty('--font-size-base', e.target.value === 'small' ? '0.8rem' : e.target.value === 'large' ? '1rem' : '0.875rem'); }}><option value="small">Small</option><option value="medium">Medium</option><option value="large">Large</option></select></label><label className="flex items-center gap-2"><input type="checkbox" defaultChecked={localStorage.getItem('uba_chart_animation') !== 'false'} onChange={(e) => localStorage.setItem('uba_chart_animation', String(e.target.checked))} /> Chart animation enabled</label></div>}
         {tab === 'Machine Learning' && <div className="col-span-full space-y-4 text-sm">
-          <div className="rounded-md border border-line p-4 opacity-75 dark:border-darkLine">
+          <div className="rounded-md border border-line p-4 dark:border-darkLine">
             <div className="flex items-center gap-3">
               <Brain size={20} />
               <h2 className="text-lg font-semibold">Machine Learning Anomaly Detection</h2>
-              <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-700 dark:bg-gray-800 dark:text-gray-400">Coming Soon</span>
+              <span className={`rounded-full px-2 py-0.5 text-xs ${mlEnabled ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400' : 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-400'}`}>{mlEnabled ? 'Enabled' : 'Disabled'}</span>
             </div>
-            <p className="mt-3 text-gray-600 dark:text-gray-400">Advanced ML-based anomaly detection will be integrated in the next version. This module will use behavioral baseline data already being collected to train models like Isolation Forest and LSTM networks for detecting unusual patterns.</p>
+            <p className="mt-3 text-gray-600 dark:text-gray-400">Uses the reference 14-feature contract and combines RandomForest and IsolationForest scores. Scoring runs only when ML is enabled.</p>
           </div>
-          <fieldset disabled className="grid gap-3 rounded-md border border-line p-4 text-gray-500 dark:border-darkLine dark:text-gray-500 md:grid-cols-2">
-            <legend className="px-2 font-medium">Model Configuration</legend>
-            <label>Algorithm<select className="mt-1 block w-full rounded border border-line px-3 py-2"><option>Isolation Forest</option></select></label>
-            <label>Contamination rate<input className="mt-1 block w-full rounded border border-line px-3 py-2" defaultValue="0.05" /></label>
-            <label>Training window<select className="mt-1 block w-full rounded border border-line px-3 py-2"><option>30 days</option></select></label>
-            <label>Retrain interval<select className="mt-1 block w-full rounded border border-line px-3 py-2"><option>Weekly</option></select></label>
-            <label>ML anomaly weight<input type="range" min="0" max="100" defaultValue="50" className="mt-1 block w-full" /></label>
-            <label>Minimum confidence<input type="range" min="0" max="100" defaultValue="70" className="mt-1 block w-full" /></label>
-            <div>Status: Not trained</div><div>Last trained: Never</div><div>Training data: 0 events</div><button className="rounded bg-gray-300 px-3 py-2 text-gray-600">Train Model</button>
-          </fieldset>
-          <div className="rounded-md border border-line p-3 text-gray-600 dark:border-darkLine dark:text-gray-400">The system is already collecting behavioral baseline data (login patterns, application usage, network behavior) that will be used to train ML models. Enable this feature in a future update.</div>
+          <div className="grid gap-4 rounded-md border border-line p-4 dark:border-darkLine md:grid-cols-2">
+            <label className="flex items-center gap-2 text-sm md:col-span-2"><input type="checkbox" checked={mlEnabled} onChange={(e) => toggleMlEnabled(e.target.checked)} /> Enable ML scoring</label>
+            <label className="text-sm">ML score weight: {mlWeight}%<input type="range" min="0" max="100" value={mlWeight} className="mt-2 block w-full" onChange={(e) => setMlWeight(Number(e.target.value))} /></label>
+            <label className="text-sm">ML alert threshold: {mlThreshold}%<input type="range" min="30" max="100" value={mlThreshold} className="mt-2 block w-full" onChange={(e) => setMlThreshold(Number(e.target.value))} /></label>
+            <div className="text-sm text-gray-600 dark:text-gray-400">Model status: {mlStatus.data?.is_loaded ? `${mlStatus.data?.model_type}` : 'Not loaded'}</div>
+            <div className="text-sm text-gray-600 dark:text-gray-400">Feature count: {(mlStatus.data?.feature_names || []).length || 14}</div>
+            <button className="w-fit rounded bg-ink px-3 py-2 text-white" onClick={saveMlSettings}>Save ML Settings</button>
+            {mlMessage && <div className="text-sm text-blue-600 dark:text-blue-400">{mlMessage}</div>}
+          </div>
         </div>}
         {tab === 'Data Management' && <DataManagement indexInfo={indexInfo} />}
-        {tab === 'System' && <pre className="col-span-full rounded bg-slate-950 p-3 text-xs text-white">{JSON.stringify(system.data || {}, null, 2)}</pre>}
+        {tab === 'System' && <div className="col-span-full space-y-4"><pre className="rounded bg-slate-950 p-3 text-xs text-white">{JSON.stringify(system.data || {}, null, 2)}</pre><EndpointSetupGuide counts={debugCounts.data} mlStatus={mlStatus.data} onRefresh={() => { debugCounts.refetch(); mlStatus.refetch(); }} /></div>}
         {tab === 'About' && <div className="text-sm text-slate-600 dark:text-slate-300">UBA Platform v1.0. Built with FastAPI, Elasticsearch, MongoDB, React, Vite, Tailwind, TanStack Query/Table, Recharts, and Zustand.</div>}
       </div>
     </div>
@@ -211,4 +239,21 @@ function UserRow({ user, isSelf, onUpdate, onDelete }: { user: any; isSelf: bool
     <td className="p-2">{formatKigali(user.created_at)}</td>
     <td className="p-2"><div className="flex gap-2"><button className="inline-flex items-center gap-1 rounded border border-line px-2 py-1 dark:border-darkLine" onClick={() => onUpdate(user.username, { email, role, disabled })}><Save size={14} /> Save</button><button className="inline-flex items-center gap-1 rounded border border-line px-2 py-1 text-red-600 disabled:opacity-40 dark:border-darkLine" disabled={isSelf} onClick={() => { if (confirm(`Delete ${user.username}?`)) onDelete(user.username); }}><Trash2 size={14} /> Delete</button></div></td>
   </tr>;
+}
+
+function EndpointSetupGuide({ counts, mlStatus, onRefresh }: { counts: any; mlStatus: any; onRefresh: () => void }) {
+  const statusRow = (label: string, count: number, warn = false) => {
+    const ok = Number(count || 0) > 0;
+    const Icon = ok ? CheckCircle2 : warn ? AlertCircle : AlertCircle;
+    const color = ok ? 'text-green-600 dark:text-green-400' : warn ? 'text-amber-600 dark:text-amber-400' : 'text-red-600 dark:text-red-400';
+    return <div className={`flex items-center gap-2 ${color}`}><Icon size={16} /><span>{label}: {Number(count || 0).toLocaleString()} events</span></div>;
+  };
+  return <section className="rounded-md border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
+    <div className="mb-3 flex items-center justify-between"><h3 className="font-medium text-gray-900 dark:text-gray-100">Endpoint Configuration</h3><button className="rounded border border-gray-300 bg-white px-3 py-1.5 text-sm dark:border-gray-600 dark:bg-gray-800" onClick={onRefresh}>Check Now</button></div>
+    <div className="space-y-4 text-sm">
+      <details className="rounded border border-gray-200 p-3 dark:border-gray-700" open><summary className="cursor-pointer font-medium">Enable File Deletion Logging (Sysmon Event 23)</summary><ol className="mt-3 list-decimal space-y-1 pl-5 text-gray-700 dark:text-gray-300"><li>Open Notepad as Administrator on the monitored PC.</li><li>Open <code>C:\Sysmon\sysmonconfig.xml</code>.</li><li>Find <code>&lt;/EventFiltering&gt;</code> near the bottom.</li><li>Add the FileDelete and FileCreateTime XML block above that closing tag.</li><li>Save the file.</li><li>Run <code>C:\Sysmon\Sysmon64.exe -c C:\Sysmon\sysmonconfig.xml</code>.</li><li>Run <code>Restart-Service winlogbeat</code>.</li><li>Delete a test file from Desktop, then click Check Now.</li></ol><div className="mt-3">{statusRow('Sysmon 23 file deletions', counts?.sysmon_23_count || 0)}</div></details>
+      <details className="rounded border border-gray-200 p-3 dark:border-gray-700" open><summary className="cursor-pointer font-medium">Enable USB Device Logging (Security Event 6416)</summary><ol className="mt-3 list-decimal space-y-1 pl-5 text-gray-700 dark:text-gray-300"><li>Open PowerShell as Administrator on the monitored PC.</li><li>Run <code>auditpol /set /subcategory:"Removable Storage" /success:enable /failure:enable</code>.</li><li>Verify with <code>auditpol /get /subcategory:"Removable Storage"</code>.</li><li>Run <code>Restart-Service winlogbeat</code>.</li><li>Connect a USB flash drive, wait 15 seconds, then click Check Now.</li></ol><div className="mt-3">{statusRow('Security 6416 USB events', counts?.['6416_count'] || 0, true)}</div></details>
+      <details className="rounded border border-gray-200 p-3 dark:border-gray-700" open><summary className="cursor-pointer font-medium">Monitoring Status Check</summary><div className="mt-3 space-y-2">{statusRow('Login events (4624)', counts?.['4624_count'] || 0)}{statusRow('Failed logins (4625)', counts?.['4625_count'] || 0, true)}{statusRow('Process launches (Sysmon 1)', counts?.sysmon_1_count || 0)}{statusRow('DNS queries (Sysmon 22)', counts?.sysmon_22_count || 0)}{statusRow('File deletion (Sysmon 23)', counts?.sysmon_23_count || 0)}{statusRow('USB events (6416)', counts?.['6416_count'] || 0, true)}<div className="pt-2 text-gray-700 dark:text-gray-300">Total events indexed: {Number(counts?.total_events || 0).toLocaleString()}</div><div className={`pt-2 ${mlStatus?.is_loaded ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>ML Model: {mlStatus?.is_loaded ? `Loaded - ${mlStatus?.model_type}` : 'Not loaded'}</div></div></details>
+    </div>
+  </section>;
 }

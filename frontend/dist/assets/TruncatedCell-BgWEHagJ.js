@@ -1,0 +1,1 @@
+import{a3 as u}from"./index-wAGMCd9z.js";function o(r,n=60){return r?r.length<=n?r:`${r.slice(0,n)}...`:"-"}function l({value:r,maxLen:n=60,className:s=""}){const t=r??"-",c=o(t,n),e=t.length>n;return u.jsx("span",{title:e?t:void 0,className:`${e?"cursor-help":"cursor-default"} ${s}`,children:c})}export{l as T};

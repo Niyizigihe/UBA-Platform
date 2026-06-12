@@ -95,3 +95,47 @@ textarea {
   padding: 12px 16px !important;
   font-size: 0.875rem !important;
 }
+
+[data-uba-table]:not(.uba-grid-table) {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+
+[data-uba-table]:not(.uba-grid-table) th,
+[data-uba-table]:not(.uba-grid-table) td {
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.uba-grid-table th,
+.uba-grid-table td {
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.table-container {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.uba-cell {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.uba-truncate {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

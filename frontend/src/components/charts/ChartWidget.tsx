@@ -12,7 +12,13 @@ function ChartWidget({ source, title, onRemove }: { source: string; title: strin
   const [type, setType] = useState<'line' | 'bar' | 'pie'>('bar');
   const [expanded, setExpanded] = useState(false);
   const ref = useRef<HTMLElement>(null);
-  const query = useQuery({ queryKey: ['chart', source], queryFn: () => getChart({ chart_type: source, time_range: '24h' }), staleTime: 30_000, refetchInterval: 30_000 });
+  const query = useQuery({
+    queryKey: ['chart', source],
+    queryFn: () => getChart({ chart_type: source, time_range: '24h' }),
+    staleTime: 60_000,
+    refetchInterval: false,
+    retry: 1,
+  });
   const data = (query.data?.labels ?? []).map((label: string, i: number) => ({ label, value: query.data.datasets[0].data[i] }));
   async function downloadPng() {
     if (!ref.current) return;

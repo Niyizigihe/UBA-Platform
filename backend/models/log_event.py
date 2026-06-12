@@ -22,6 +22,18 @@ class TranslatedLogEvent(BaseModel):
     process: str | None = None
     file: str | None = None
     path: str | None = None
+    domain: str | None = None
+    website: str | None = None
+    url: str | None = None
+    exact_url: str | None = None
+    page_title: str | None = None
+    url_confidence: str | None = None
+    file_action: str | None = None
+    folder: str | None = None
+    device_name: str | None = None
+    device_class: str | None = None
+    device_instance_id: str | None = None
+    explanation: str | None = None
     hidden_by_default: bool = False
     raw: dict[str, Any] = Field(default_factory=dict)
 

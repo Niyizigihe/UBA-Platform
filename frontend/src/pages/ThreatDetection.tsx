@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, BellOff, CheckCircle, Clock } from 'lucide-react';
+import { AlertTriangle, BellOff, Brain, CheckCircle, Clock } from 'lucide-react';
+import TruncatedCell from '../components/common/TruncatedCell';
 import SeverityBadge from '../components/common/SeverityBadge';
 import { api, getAlerts, getThreatStats } from '../lib/api';
 import { formatKigali } from '../lib/timeUtils';
@@ -53,7 +54,7 @@ export default function ThreatDetection() {
       setNote('');
     }
   });
-  const rows = alerts.data ?? [];
+  const rows = [...(alerts.data ?? [])].sort((a: any, b: any) => new Date(b.triggered_at || b.created_at || 0).getTime() - new Date(a.triggered_at || a.created_at || 0).getTime());
   const stat = stats.data ?? {};
   return (
     <div className="space-y-4">
@@ -67,12 +68,12 @@ export default function ThreatDetection() {
         {['open', 'acknowledged', 'resolved'].map((s) => <button key={s} className={`rounded border p-3 text-left ${status === s ? 'border-transparent bg-ink text-white' : 'border-line bg-white dark:border-darkLine dark:bg-darkCard'}`} onClick={() => setStatus(s)}><div className="flex items-center gap-2 font-medium">{statusInfo[s].icon}{statusInfo[s].label}</div><div className="mt-1 text-xs opacity-80">{statusInfo[s].description}</div></button>)}
       </div>
       <div className="grid gap-3 md:grid-cols-4">
-        {Object.entries({ Open: stat.open, Critical: stat.critical, High: stat.high, Medium: stat.medium, Acknowledged: stat.acknowledged, 'Resolved today': stat.resolved_today, Suppressed: stat.suppressed, 'Total ever': stat.total_ever }).map(([label, value]) => <div key={label} className="rounded-md border border-line bg-white p-3 dark:border-darkLine dark:bg-darkCard">{label}: {Number(value || 0).toLocaleString()}</div>)}
+        {Object.entries({ Open: stat.open, Critical: stat.critical, High: stat.high, Medium: stat.medium, Acknowledged: stat.acknowledged, 'Resolved today': stat.resolved_today, Suppressed: stat.suppressed, 'Total ever': stat.total_ever, 'ML Anomalies': stat.ml_anomalies_open }).map(([label, value]) => <div key={label} className="rounded-md border border-line bg-white p-3 dark:border-darkLine dark:bg-darkCard">{label}: {Number(value || 0).toLocaleString()}</div>)}
       </div>
       {rows.map((alert: any) => (
         <article key={alert.alert_id} className="rounded-md border border-l-4 border-line border-l-red-500 bg-white p-4 dark:border-darkLine dark:bg-darkCard">
-          <div className="flex flex-wrap items-center gap-3"><SeverityBadge severity={alert.severity} /><span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs ${statusInfo[alert.status || status]?.className || statusInfo.open.className}`}>{statusInfo[alert.status || status]?.icon}{alert.status || status}</span><strong>{alert.rule_name}</strong><span className="text-sm text-slate-500">{formatKigali(alert.triggered_at)}</span></div>
-          <p className="mt-3 text-sm">{alert.description}</p>
+          <div className="flex flex-wrap items-center gap-3"><SeverityBadge severity={alert.severity} /><span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs ${statusInfo[alert.status || status]?.className || statusInfo.open.className}`}>{statusInfo[alert.status || status]?.icon}{alert.status || status}</span><strong>{alert.rule_name}</strong>{alert.rule_name === 'ML_ANOMALY_DETECTED' && <span className="inline-flex items-center gap-1 text-sm font-medium text-purple-700 dark:text-purple-400"><Brain size={14} className="text-purple-600" /> Score: {Number(alert.ml_score || 0).toFixed(1)}%</span>}<span className="text-sm text-slate-500">{formatKigali(alert.triggered_at)}</span></div>
+          <p className="mt-3 text-sm"><TruncatedCell value={alert.description} maxLen={60} /></p>
           <div className="mt-3 text-sm text-slate-600">User: {alert.affected_user || '-'} | Host: {alert.affected_host || '-'} | Events: {(alert.raw_events || []).length}</div>
           {alert.acknowledged_by && (
             <div className="mt-3 rounded-md border border-amber-200 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-900/20">

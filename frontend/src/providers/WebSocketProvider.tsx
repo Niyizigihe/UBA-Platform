@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import type { LogEvent } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
 
@@ -16,6 +17,7 @@ interface WSContextValue {
 const WSContext = createContext<WSContextValue | null>(null);
 
 export function WebSocketProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
   const [isConnected, setIsConnected] = useState(false);
   const [reconnectAttempt, setReconnectAttemptState] = useState(0);
   const [lastMessage, setLastMessage] = useState<any>(null);
@@ -96,6 +98,12 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
           console.log('[WS] Received events:', data.data.length, '| Types:', [...new Set(data.data.map((item: LogEvent) => item.event_type))]);
           recordWsEvents(data.count || data.data.length || 0);
           setEvents((prev) => [...data.data.slice().reverse(), ...prev].slice(0, 1000));
+          return;
+        }
+        if (data.type === 'host_status_change') {
+          console.log('[WS] Host status change:', data.host, data.status, 'new:', Boolean(data.is_new));
+          void queryClient.invalidateQueries({ queryKey: ['hosts'] });
+          void queryClient.invalidateQueries({ queryKey: ['stats'] });
         }
       } catch (error) {
         console.error('[WS] Parse error:', error);
@@ -132,7 +140,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         return attempt;
       });
     };
-  }, [recordWsEvents, setStoreReconnectAttempt, touch, updateConnected, updateReconnectAttempt]);
+  }, [queryClient, recordWsEvents, setStoreReconnectAttempt, touch, updateConnected, updateReconnectAttempt]);
 
   useEffect(() => {
     mountedRef.current = true;

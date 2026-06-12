@@ -10,7 +10,7 @@ export default function ActivityLogs() {
   const [searchParams] = useSearchParams();
   const [filters, setFilters] = useState<Record<string, string>>(() => {
     const search = searchParams.get('search');
-    const initial: Record<string, string> = {};
+    const initial: Record<string, string> = { hide_local_website_visits: 'true' };
     if (search) initial.search = search;
     return initial;
   });

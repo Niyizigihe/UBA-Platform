@@ -50,6 +50,7 @@ async def threat_stats(mongo: Annotated[AsyncIOMotorDatabase, Depends(get_mongo)
                 "acknowledged": [{"$match": {"status": "acknowledged"}}, {"$count": "count"}],
                 "resolved_today": [{"$match": {"status": "resolved", "resolved_at": {"$gte": today_start}}}, {"$count": "count"}],
                 "suppressed": [{"$match": {"status": "suppressed"}}, {"$count": "count"}],
+                "ml_anomalies_open": [{"$match": {"status": "open", "rule_name": "ML_ANOMALY_DETECTED"}}, {"$count": "count"}],
                 "total_ever": [{"$count": "count"}],
             }
         }
@@ -68,6 +69,7 @@ async def threat_stats(mongo: Annotated[AsyncIOMotorDatabase, Depends(get_mongo)
         "acknowledged": count("acknowledged"),
         "resolved_today": count("resolved_today"),
         "suppressed": count("suppressed"),
+        "ml_anomalies_open": count("ml_anomalies_open"),
         "total_ever": count("total_ever"),
     }
 

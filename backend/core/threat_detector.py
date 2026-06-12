@@ -10,6 +10,7 @@ from elasticsearch import AsyncElasticsearch
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from config import get_settings
+from core.es_utils import healthy_index_pattern
 from core.event_translator import SUSPICIOUS_PROCESS_PATTERNS, translate_event
 from core.notifications import notify_alert
 from core.time_utils import KIGALI_TZ, make_aware, parse_any_datetime
@@ -62,12 +63,13 @@ async def insert_alert_once(mongo: AsyncIOMotorDatabase, alert: dict) -> None:
 
 async def recent_events(es: AsyncElasticsearch, event_ids: list[int], minutes: int, size: int = 200) -> list[dict]:
     response = await es.search(
-        index=get_settings().es_index_pattern,
+        index=await healthy_index_pattern(es, get_settings().es_index_pattern),
         query={"bool": {"filter": [{"range": {"@timestamp": {"gte": f"now-{minutes}m"}}}, {"terms": {"winlog.event_id": event_ids}}]}},
         size=size,
         sort=[{"@timestamp": "desc"}],
     )
-    return response["hits"]["hits"]
+    body = response.body if hasattr(response, "body") else response
+    return body.get("hits", {}).get("hits", [])
 
 
 async def detect_threats(es: AsyncElasticsearch, mongo: AsyncIOMotorDatabase) -> None:
@@ -94,12 +96,13 @@ async def detect_threats(es: AsyncElasticsearch, mongo: AsyncIOMotorDatabase) ->
     delete_threshold = settings.get("mass_file_deletion_threshold", 20)
     delete_window = settings.get("mass_file_window_minutes", 10)
     deletions = await es.search(
-        index=get_settings().es_index_pattern,
+        index=await healthy_index_pattern(es, get_settings().es_index_pattern),
         query={"bool": {"filter": [{"range": {"@timestamp": {"gte": f"now-{delete_window}m"}}}, {"terms": {"winlog.event_id": [23, 4660]}}]}},
         size=0,
         aggs={"by_user": {"terms": {"field": "winlog.event_data.SubjectUserName", "size": 50}}},
     )
-    for bucket in deletions["aggregations"]["by_user"]["buckets"]:
+    deletions_body = deletions.body if hasattr(deletions, "body") else deletions
+    for bucket in deletions_body.get("aggregations", {}).get("by_user", {}).get("buckets", []):
         if bucket["doc_count"] >= delete_threshold:
             await insert_alert_once(mongo, {"rule_name": "MASS_FILE_DELETION", "severity": "critical" if bucket["doc_count"] >= 50 else "high", "affected_user": bucket["key"], "affected_host": None, "description": f"{bucket['doc_count']} file deletions within {delete_window} minutes", "event_ids": [23, 4660], "raw_events": []})
 
@@ -146,9 +149,10 @@ async def detect_threats(es: AsyncElasticsearch, mongo: AsyncIOMotorDatabase) ->
             if not recent_admin:
                 await insert_alert_once(mongo, {"rule_name": "ADMIN_PRIVILEGE_USE", "severity": "critical", "affected_user": event["username"], "affected_host": event["host"], "description": f"Privileged user executed suspicious command: {event['description']}", "event_ids": [4672, eid], "raw_events": [event["raw"]]})
         if eid == 6416:
-            transfer = await es.count(index=get_settings().es_index_pattern, query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-30m"}}}, {"terms": {"winlog.event_id": [11, 4663]}}, {"term": {"winlog.event_data.SubjectUserName": event["username"]}}]}})
-            if transfer["count"] >= settings.get("usb_transfer_file_threshold", 10):
-                await insert_alert_once(mongo, {"rule_name": "USB_MASS_TRANSFER", "severity": "high", "affected_user": event["username"], "affected_host": event["host"], "description": f"USB connection followed by {transfer['count']} file operations", "event_ids": [6416, 11, 4663], "raw_events": [event["raw"]]})
+            transfer = await es.count(index=await healthy_index_pattern(es, get_settings().es_index_pattern), query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-30m"}}}, {"terms": {"winlog.event_id": [11, 4663]}}, {"term": {"winlog.event_data.SubjectUserName": event["username"]}}]}})
+            transfer_count = transfer.body.get("count", 0) if hasattr(transfer, "body") else transfer.get("count", 0)
+            if transfer_count >= settings.get("usb_transfer_file_threshold", 10):
+                await insert_alert_once(mongo, {"rule_name": "USB_MASS_TRANSFER", "severity": "high", "affected_user": event["username"], "affected_host": event["host"], "description": f"USB connection followed by {transfer_count} file operations", "event_ids": [6416, 11, 4663], "raw_events": [event["raw"]]})
         if eid == 4624:
             source_host = event["raw"].get("source", {}).get("domain") or event["ip"]
             target_host = event["host"]

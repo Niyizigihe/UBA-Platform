@@ -268,7 +268,7 @@ EVENT_TYPE_BY_ID = {
     4624: "Authentication", 4625: "Authentication", 4634: "Authentication", 4647: "Authentication", 4648: "Authentication", 4672: "Authentication", 4740: "Authentication",
     1: "Process Launch", 5: "Process Exit", 4688: "Process Launch", 4689: "Process Exit",
     3: "Network Connection", 5156: "Network Connection", 22: "Website Visit",
-    11: "File Created", 23: "File Deleted", 4660: "File Deleted", 4663: "File Accessed",
+    2: "File Timestamp Modified", 11: "File Created", 23: "File Deleted", 4660: "File Deleted", 4663: "File Accessed",
     6416: "USB Device", 4103: "PowerShell", 4104: "PowerShell", 400: "PowerShell",
     6005: "System", 6006: "System", 6008: "System", 1074: "System", 7045: "Service",
     1116: "Defender Alert", 1117: "Defender Alert",
@@ -487,6 +487,8 @@ def file_display(path: str) -> tuple[str, str]:
 def is_noise_file(path: str) -> bool:
     lower = path.lower()
     suffix = PureWindowsPath(path).suffix.lower()
+    if ":zone.identifier" in lower:
+        return True
     if "\\users\\" in lower and any(folder in lower for folder in ("\\desktop\\", "\\documents\\", "\\downloads\\", "\\pictures\\")):
         return False
     if suffix in USER_FILE_EXTENSIONS:
@@ -533,7 +535,21 @@ def translate_dns(raw: dict[str, Any], user: str) -> dict[str, Any]:
     domain = query_domain(raw)
     if is_user_browsing_domain(domain, image):
         domain = display_domain(domain)
-        return {"description": f"{user} visited {domain} using {app}", "event_type": "Website Visit", "activity_type": "website_visit", "ip": domain, "hidden_by_default": False, "severity": "medium" if is_suspicious_domain(domain) else "info"}
+        return {
+            "description": f"{user} visited {domain} using {app}. DNS logs identify the site domain; exact page path/title require browser history or browser telemetry collection.",
+            "event_type": "Website Visit",
+            "activity_type": "website_visit",
+            "ip": domain,
+            "domain": domain,
+            "website": domain,
+            "url": f"https://{domain}/",
+            "exact_url": None,
+            "page_title": domain,
+            "url_confidence": "domain_only",
+            "explanation": "This was classified from Sysmon DNS Event ID 22. Windows DNS logs do not contain the browser tab title or full URL path.",
+            "hidden_by_default": False,
+            "severity": "medium" if is_suspicious_domain(domain) else "info",
+        }
     return {"description": f"{exe_name(image)} performed DNS lookup for {domain} (background service)", "event_type": "DNS Background", "activity_type": "dns_background", "ip": domain, "hidden_by_default": True, "severity": "info"}
 
 
@@ -598,27 +614,70 @@ def translate_file(raw: dict[str, Any], user: str, eid: int) -> dict[str, Any]:
     path = file_path(raw)
     name, parent = file_display(path)
     hidden = is_noise_file(path)
-    if eid == 11:
-        if PureWindowsPath(path).suffix:
-            if PureWindowsPath(path).suffix.lower() in {".exe", ".msi"} and not hidden:
+    lower_path = path.lower()
+    if ":zone.identifier" in lower_path:
+        hidden = True
+    is_recycle_bin = "$recycle.bin" in lower_path or "recycler" in lower_path
+    if eid == 2:
+        desc = f"{user} changed timestamp for {name} in {parent}"
+        event_type_name, activity = "File Timestamp Modified", "file_timestamp_modified"
+    elif eid == 11:
+        suffix = PureWindowsPath(path).suffix.lower()
+        if is_recycle_bin:
+            desc = f"{user} sent to Recycle Bin: {name}"
+            event_type_name, activity = "File Deleted", "file_deleted"
+        elif suffix:
+            if suffix in {".exe", ".msi", ".bat", ".cmd"} and "\\downloads\\" in lower_path and not hidden:
                 desc = f"New installer detected: {name} in {parent}"
+                event_type_name, activity = "Installer Created", "file_installed"
             else:
                 desc = f"{user} created file: {name} in {parent}"
+                event_type_name, activity = "File Created", "file_created"
         else:
             desc = f"{user} created folder: {name} in {parent}"
-        event_type_name, activity = "File Created", "file_created"
+            event_type_name, activity = "Folder Created", "folder_created"
     elif eid in {23, 4660}:
-        if "$recycle.bin" in path.lower() or "recycler" in path.lower():
+        if is_recycle_bin:
             desc = f"{user} permanently deleted: {name}" if eid == 23 else f"{user} sent to Recycle Bin: {name}"
         else:
             desc = f"{user} deleted: {name} (from {parent})" if eid == 23 else f"{user} permanently deleted: {name}"
         event_type_name, activity = "File Deleted", "file_deleted"
     else:
         access_mask = field(raw, "winlog.event_data.AccessMask", "winlog.event_data.AccessList", default="").lower()
-        verb = "read" if "read" in access_mask or "0x1" in access_mask else "accessed"
-        desc = f"{user} {verb} file: {name}" if name != "unknown file" else f"{user} accessed file: {path}"
-        event_type_name, activity = "File Accessed", "file_accessed"
-    return {"description": desc, "event_type": event_type_name, "activity_type": activity, "file": name, "path": path, "hidden_by_default": hidden, "severity": severity_for(raw, activity)}
+        if "0x10000" in access_mask or "delete" in access_mask:
+            verb, activity = "deleted", "file_deleted"
+        elif "0x2" in access_mask or "write" in access_mask:
+            verb, activity = "modified", "file_modified"
+        elif "0x20" in access_mask or "execute" in access_mask:
+            verb, activity = "executed", "file_executed"
+        elif "0x80" in access_mask or "read" in access_mask or "0x1" in access_mask:
+            verb, activity = "read", "file_accessed"
+        else:
+            verb, activity = "accessed", "file_accessed"
+        desc = f"{user} {verb} file: {name}" if name != "unknown file" else f"{user} {verb} file: {path}"
+        event_type_name = "File Accessed" if activity == "file_accessed" else "File Modified" if activity == "file_modified" else "File Deleted" if activity == "file_deleted" else "File Executed"
+    action_labels = {
+        "file_created": "Created",
+        "folder_created": "Created folder",
+        "file_deleted": "Deleted",
+        "file_modified": "Modified",
+        "file_executed": "Executed",
+        "file_accessed": "Accessed",
+        "file_timestamp_modified": "Timestamp modified / possible rename or move",
+        "file_installed": "Installer created",
+    }
+    return {
+        "description": desc,
+        "event_type": event_type_name,
+        "activity_type": activity,
+        "file_action": action_labels.get(activity, "Accessed"),
+        "file": name,
+        "path": path,
+        "folder": parent,
+        "explanation": f"File event {eid}: {action_labels.get(activity, 'Accessed')} {name}. Parent folder: {parent}. Full path: {path}",
+        "hidden_by_default": hidden,
+        "severity": severity_for(raw, activity),
+    }
 
 
 def translate_login(raw: dict[str, Any], user: str, host: str, eid: int) -> dict[str, Any]:
@@ -668,10 +727,21 @@ def translate_system(raw: dict[str, Any], user: str, host: str, eid: int) -> dic
 
 
 def translate_usb(raw: dict[str, Any], user: str) -> dict[str, Any]:
-    device = field(raw, "winlog.event_data.DeviceDescription", default="USB device")
-    class_name = field(raw, "winlog.event_data.ClassName", default="")
-    desc = f"{user} plugged in USB device: {device} ({class_name})" if class_name else f"{user} connected: {device}"
-    return {"description": desc, "event_type": "USB Device", "activity_type": "usb_device", "hidden_by_default": False, "severity": "medium"}
+    device = field(raw, "winlog.event_data.DeviceDescription", "winlog.event_data.DeviceName", default="USB device")
+    class_name = field(raw, "winlog.event_data.ClassName", "winlog.event_data.DeviceClass", default="")
+    instance_id = field(raw, "winlog.event_data.DeviceInstanceId", "winlog.event_data.DeviceInstanceID", "winlog.event_data.DeviceId", "winlog.event_data.DeviceID", default="")
+    desc = f"{user} plugged in USB/flash storage device: {device} ({class_name})" if class_name else f"{user} connected USB/flash storage device: {device}"
+    return {
+        "description": desc,
+        "event_type": "USB Device",
+        "activity_type": "usb_device",
+        "device_name": device,
+        "device_class": class_name,
+        "device_instance_id": instance_id,
+        "explanation": "Security Event ID 6416 indicates a new external device was recognized. Flash disks require Windows Removable Storage auditing or DriverFrameworks events to be shipped.",
+        "hidden_by_default": False,
+        "severity": "medium",
+    }
 
 
 def translate_powershell(raw: dict[str, Any], user: str) -> dict[str, Any]:
@@ -696,7 +766,7 @@ def translate_event(raw_es_doc: dict[str, Any]) -> dict[str, Any] | None:
         if maybe is None:
             return None
         base = maybe
-    elif eid in {11, 23, 4660, 4663}:
+    elif eid in {2, 11, 23, 4660, 4663}:
         base = translate_file(raw, user, eid)
     elif eid in {4624, 4625, 4634, 4647, 4648, 4672, 4740}:
         base = translate_login(raw, user, host, eid)
@@ -724,6 +794,18 @@ def translate_event(raw_es_doc: dict[str, Any]) -> dict[str, Any] | None:
         "process": base.get("process") or exe_name(image_path(raw)),
         "file": base.get("file"),
         "path": base.get("path"),
+        "domain": base.get("domain"),
+        "website": base.get("website"),
+        "url": base.get("url"),
+        "exact_url": base.get("exact_url"),
+        "page_title": base.get("page_title"),
+        "url_confidence": base.get("url_confidence"),
+        "file_action": base.get("file_action"),
+        "folder": base.get("folder"),
+        "device_name": base.get("device_name"),
+        "device_class": base.get("device_class"),
+        "device_instance_id": base.get("device_instance_id"),
+        "explanation": base.get("explanation"),
         "hidden_by_default": bool(base.get("hidden_by_default", False)),
         "raw": raw,
     }

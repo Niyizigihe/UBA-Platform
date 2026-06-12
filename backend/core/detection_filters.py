@@ -112,6 +112,12 @@ def should_hide_event(event: dict, settings: dict, explicit_event_type: str | No
     process = str(event.get("process_name") or event.get("process") or "").lower()
     activity_type = str(event.get("activity_type") or "")
 
+    # USB device detection often comes from Security 6416 or DriverFrameworks events
+    # where Windows does not attach a human username. Do not hide those fallback rows
+    # as "system noise" or the USB page appears empty even when the source events exist.
+    if activity_type == "usb_device":
+        return False
+
     if setting_enabled(settings, "hide_system_accounts", "hide_system_account_events", True):
         if username in SYSTEM_ACCOUNTS:
             return True

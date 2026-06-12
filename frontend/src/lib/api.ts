@@ -12,6 +12,19 @@ export interface LogEvent {
   ip?: string;
   process?: string;
   file?: string;
+  path?: string;
+  domain?: string;
+  website?: string;
+  url?: string;
+  exact_url?: string;
+  page_title?: string;
+  url_confidence?: string;
+  file_action?: string;
+  folder?: string;
+  device_name?: string;
+  device_class?: string;
+  device_instance_id?: string;
+  explanation?: string;
   activity_type?: string;
   hidden_by_default?: boolean;
   description: string;
@@ -90,3 +103,8 @@ export const getAnalyticsTerms = async (field: string) => (await api.get('/analy
 export const getAnalyticsFields = async () => (await api.get('/analytics/fields')).data;
 export const getAnalyticsHistogram = async () => (await api.get('/analytics/histogram', { params: { field: '@timestamp', interval: '1h' } })).data;
 export const getAnalyticsTimeline = async () => (await api.get('/analytics/timeline', { params: { interval: '1h' } })).data;
+export const getMlStatus = async () => (await api.get('/ml/status')).data;
+export const getMlPredictions = async () => (await api.get('/ml/predictions')).data;
+export const getMlAnalytics = async () => (await api.get('/ml/analytics')).data;
+export const getMlUserHistory = async (username: string) => (await api.get(`/ml/user/${encodeURIComponent(username)}/history`)).data;
+export const getDebugEventCount = async () => (await api.get('/debug/event-count')).data;

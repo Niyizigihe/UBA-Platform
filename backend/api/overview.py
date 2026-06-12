@@ -10,7 +10,8 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from config import get_settings
 from core.cache import TTLCache
-from core.host_tracker import _public_host, refresh_host_statuses
+from core.es_utils import healthy_index_pattern
+from core.host_tracker import _public_host, latest_host_presence, refresh_host_statuses
 from dependencies import get_es, get_mongo
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
@@ -45,8 +46,12 @@ def time_range_filter(time_range: str = "24h") -> dict:
 
 
 async def count(es: AsyncElasticsearch, filters: list[dict]) -> int:
-    response = await es.count(index=get_settings().es_index_pattern, query={"bool": {"filter": filters}})
-    return int(response["count"])
+    try:
+        index = await healthy_index_pattern(es, get_settings().es_index_pattern)
+        response = await es.count(index=index, query={"bool": {"filter": filters}})
+        return int(response["count"])
+    except Exception:
+        return 0
 
 
 @router.get("/stats")
@@ -61,24 +66,25 @@ async def stats(
         return cached
     now = datetime.now(timezone.utc)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    try:
-        await refresh_host_statuses(mongo, es)
-    except Exception:
-        pass
-    total_today, total_period, host_docs, open_alerts, critical_alerts, latest = await asyncio.gather(
+    index = await healthy_index_pattern(es, get_settings().es_index_pattern)
+    total_today, total_period, host_docs, open_alerts, critical_alerts, latest, settings_doc = await asyncio.gather(
         count(es, [{"range": {"@timestamp": {"gte": today.isoformat()}}}]),
         count(es, [time_range_filter(time_range)]),
         mongo.hosts.find({}).to_list(length=2000),
         mongo.alerts.count_documents({"status": "open"}),
         mongo.alerts.count_documents({"status": "open", "severity": "critical"}),
-        es.search(index=get_settings().es_index_pattern, query={"bool": {"filter": [time_range_filter("24h")]}}, size=1, sort=[{"@timestamp": "desc"}], source_includes=["@timestamp"]),
+        es.search(index=index, query={"bool": {"filter": [time_range_filter("24h")]}}, size=1, sort=[{"@timestamp": "desc"}], source_includes=["@timestamp"]),
+        mongo.settings.find_one({"_id": "app"}),
     )
     public_hosts = [_public_host(host) for host in host_docs]
     active_hosts = sum(1 for host in public_hosts if host["status"] == "online")
     total_hosts = len(public_hosts)
     last_log = None
-    if latest["hits"]["hits"]:
-        last_log = latest["hits"]["hits"][0]["_source"].get("@timestamp")
+    latest_hits = latest.body.get("hits", {}).get("hits", []) if hasattr(latest, "body") else latest.get("hits", {}).get("hits", [])
+    if latest_hits:
+        last_log = latest_hits[0].get("_source", {}).get("@timestamp")
+    ml_enabled = bool((settings_doc or {}).get("ml_enabled", False))
+    ml_anomaly_count = await mongo.user_profiles.count_documents({"ml_anomaly": True}) if ml_enabled else 0
     response = {
         "total_logs_today": total_today,
         "total_logs_period": total_period,
@@ -89,6 +95,8 @@ async def stats(
         "logs_per_minute": round(total_period / max(1, 24 * 60), 2),
         "last_log_received": last_log,
         "last_updated": now.isoformat(),
+        "ml_enabled": ml_enabled,
+        "ml_anomaly_count": ml_anomaly_count,
     }
     return cache.set(key, response)
 
@@ -138,8 +146,11 @@ async def charts(
         aggs = {"items": {"terms": {"field": "winlog.event_id.keyword", "size": 10}}}
 
     try:
-        response = await es.search(index=get_settings().es_index_pattern, query=base, size=0, aggs=aggs)
+        index = await healthy_index_pattern(es, get_settings().es_index_pattern)
+        response = await es.search(index=index, query=base, size=0, aggs=aggs)
     except BadRequestError as exc:
+        return {"labels": [], "datasets": [{"name": chart_type, "data": []}], "metadata": {"error": str(exc)}}
+    except Exception as exc:
         return {"labels": [], "datasets": [{"name": chart_type, "data": []}], "metadata": {"error": str(exc)}}
     if "timeline" in response["aggregations"]:
         buckets = response["aggregations"]["timeline"]["buckets"]
@@ -175,8 +186,15 @@ async def badge_counts(
     today = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     one_hour = (now - timedelta(hours=1)).isoformat()
     es_response, open_threats, host_docs = await asyncio.gather(
-        es.search(
-            index=get_settings().es_index_pattern,
+        # The search index is resolved first to avoid red shards causing missing aggregations.
+        asyncio.create_task(healthy_index_pattern(es, get_settings().es_index_pattern)),
+        mongo.alerts.count_documents({"status": "open"}),
+        mongo.hosts.find({}).to_list(length=2000),
+    )
+    index, open_threats, host_docs = es_response, open_threats, host_docs
+    try:
+        es_response = await es.search(
+            index=index,
             query={"bool": {"filter": [{"range": {"@timestamp": {"gte": today}}}]}},
             size=0,
             aggs={
@@ -191,18 +209,22 @@ async def badge_counts(
                     }
                 }
             },
-        ),
-        mongo.alerts.count_documents({"status": "open"}),
-        mongo.hosts.find({}).to_list(length=2000),
-    )
-    offline_hosts = sum(1 for host in host_docs if _public_host(host)["status"] == "offline")
-    buckets = es_response["aggregations"]["badges"]["buckets"]
+        )
+        es_body = es_response.body if hasattr(es_response, "body") else es_response
+    except Exception:
+        es_body = {}
+    offline_hosts = 0
+    for host in host_docs:
+        public = _public_host(host)
+        if public["status"] == "offline":
+            offline_hosts += 1
+    buckets = es_body.get("aggregations", {}).get("badges", {}).get("buckets", {})
     result = {
         "open_threats": open_threats,
-        "failed_logins_1h": buckets["failed_logins_1h"]["doc_count"],
-        "file_deletions_today": buckets["file_deletions_today"]["doc_count"],
-        "external_connections_today": buckets["external_connections_today"]["doc_count"],
-        "usb_connections_today": buckets["usb_connections_today"]["doc_count"],
+        "failed_logins_1h": buckets.get("failed_logins_1h", {}).get("doc_count", 0),
+        "file_deletions_today": buckets.get("file_deletions_today", {}).get("doc_count", 0),
+        "external_connections_today": buckets.get("external_connections_today", {}).get("doc_count", 0),
+        "usb_connections_today": buckets.get("usb_connections_today", {}).get("doc_count", 0),
         "offline_hosts": offline_hosts,
     }
     return cache.set("badge-counts", result)
@@ -216,8 +238,9 @@ async def sparklines(
     cached = cache.get("sparklines", 30)
     if cached:
         return cached
+    index = await healthy_index_pattern(es, get_settings().es_index_pattern)
     response = await es.search(
-        index=get_settings().es_index_pattern,
+        index=index,
         query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-7d/d"}}}]}},
         size=0,
         aggs={
@@ -230,7 +253,7 @@ async def sparklines(
             }
         },
     )
-    buckets = response["aggregations"]["days"]["buckets"]
+    buckets = response.body.get("aggregations", {}).get("days", {}).get("buckets", [])
     labels = [bucket["key_as_string"][:10] for bucket in buckets]
     threat_rows = await mongo.alerts.aggregate([
         {"$match": {"triggered_at": {"$gte": datetime.now(timezone.utc) - timedelta(days=7)}}},

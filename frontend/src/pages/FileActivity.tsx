@@ -1,10 +1,10 @@
 import { useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { Eye, FileText, FolderPlus, Monitor, Package, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Eye, FileText, FolderPlus, Monitor, Package, Pencil, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { getFilesRecent, getFileStats, getKnownHosts } from '../lib/api';
 import SeverityBadge from '../components/common/SeverityBadge';
 import { SkeletonRows } from '../components/common/Skeleton';
-import { formatKigali, formatKigaliRelative } from '../lib/timeUtils';
+import { formatKigali } from '../lib/timeUtils';
 
 const activityOptions = ['All', 'Created', 'Deleted', 'Permanently Deleted', 'Accessed', 'Modified', 'Installed', 'Folder Created', 'Timestamp Modified'];
 
@@ -42,27 +42,37 @@ export default function FileActivity() {
   const [timeRange, setTimeRange] = useState('24h');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [refreshInterval, setRefreshInterval] = useState(30);
+  const [detail, setDetail] = useState<any | null>(null);
   const files = useQuery({
     queryKey: ['files-recent', { host, timeRange }],
-    queryFn: () => getFilesRecent({ host: host || undefined, time_range: timeRange, page_size: 300 }),
+    queryFn: () => getFilesRecent({ host: host || undefined, time_range: timeRange, page_size: 1000 }),
     refetchInterval: autoRefresh ? refreshInterval * 1000 : false,
     placeholderData: keepPreviousData,
+    staleTime: 10_000,
   });
   const stats = useQuery({
     queryKey: ['files-stats', { host, timeRange }],
     queryFn: () => getFileStats({ host: host || undefined, time_range: timeRange }),
     refetchInterval: autoRefresh ? refreshInterval * 1000 : false,
     placeholderData: keepPreviousData,
+    staleTime: 10_000,
   });
   const hosts = useQuery({ queryKey: ['hosts-list'], queryFn: getKnownHosts, refetchInterval: 30_000 });
-  const rows = useMemo(() => (files.data || []).map((r: any) => ({ ...r, activity: classify(r) })), [files.data]);
+  const rows = useMemo(() => (files.data || []).map((r: any) => ({ ...r, activity: r.file_action || classify(r) })), [files.data]);
   const filtered = rows.filter((r: any) => {
     const matchesHost = !host || r.host === host;
     const matchesActivity = activity === 'All' || r.activity === activity;
     const matchesSearch = !search || JSON.stringify(r).toLowerCase().includes(search.toLowerCase());
     return matchesHost && matchesActivity && matchesSearch;
   });
-  const sensitive = rows.filter((r: any) => /\\windows\\system32\\config\\|ntuser\.dat|password|credential|secret|\.key|private/i.test(String(r.path || ''))).length;
+  const apiStats = stats.data || {};
+  const derivedStats = useMemo(() => ({
+    files_created: Number(apiStats.files_created || 0),
+    files_deleted: Number(apiStats.files_deleted || 0),
+    files_accessed: Number(apiStats.files_accessed || 0),
+    sensitive_access: Number(apiStats.sensitive_access || 0),
+    bulk_operations: Number(apiStats.bulk_operations || 0)
+  }), [apiStats]);
 
   return (
     <div className="space-y-4">
@@ -78,11 +88,11 @@ export default function FileActivity() {
         </div>
       </div>
       <div className="grid gap-3 md:grid-cols-5">
-        <Card label="Files Created" value={stats.data?.files_created ?? rows.filter((r: any) => ['Created', 'Folder Created', 'Installed'].includes(r.activity)).length} onClick={() => setActivity('Created')} />
-        <Card label="Files Deleted" value={stats.data?.files_deleted ?? rows.filter((r: any) => r.activity.includes('Deleted')).length} onClick={() => setActivity('Deleted')} />
-        <Card label="Files Accessed" value={stats.data?.files_accessed ?? rows.filter((r: any) => r.activity === 'Accessed').length} onClick={() => setActivity('Accessed')} />
-        <Card label="Sensitive Access" value={stats.data?.sensitive_access ?? sensitive} />
-        <Card label="Bulk Operations" value={stats.data?.bulk_operations ?? 0} />
+        <Card label="Files Created" value={derivedStats.files_created} onClick={() => setActivity('Created')} />
+        <Card label="Files Deleted" value={derivedStats.files_deleted} onClick={() => setActivity('Deleted')} />
+        <Card label="Files Accessed" value={derivedStats.files_accessed} onClick={() => setActivity('Accessed')} />
+        <Card label="Sensitive Access" value={derivedStats.sensitive_access} />
+        <Card label="Bulk Operations" value={derivedStats.bulk_operations} />
       </div>
       <div className="flex flex-wrap items-center gap-3 rounded-md border border-gray-200 bg-white p-3 dark:border-gray-700 dark:bg-gray-900">
         <Monitor size={16} className="text-gray-400" />
@@ -113,28 +123,63 @@ export default function FileActivity() {
         <h2 className="font-medium text-gray-900 dark:text-gray-100">Recent File Operations</h2>
         {files.isLoading ? <SkeletonRows /> : (
           <div className="mt-3 overflow-x-auto">
-            <table className="w-full min-w-[1100px] text-left text-sm">
+            <table data-uba-table className="w-full min-w-[1250px] text-left text-sm">
+              <colgroup>
+                <col style={{ width: '170px' }} />
+                <col style={{ width: '140px' }} />
+                <col style={{ width: '140px' }} />
+                <col style={{ width: '150px' }} />
+                <col style={{ width: '360px' }} />
+                <col style={{ width: '90px' }} />
+                <col style={{ width: '110px' }} />
+                <col style={{ width: '90px' }} />
+              </colgroup>
               <thead className="sticky top-0 z-10 border-b border-gray-200 bg-gray-50 dark:border-gray-700 dark:bg-gray-800">
                 <tr>{['Time', 'Host', 'User', 'Activity', 'File/Path', 'Size', 'Severity', 'Actions'].map((h) => <th key={h} className="px-4 py-3 text-xs font-semibold uppercase text-gray-600 dark:text-gray-400">{h}</th>)}</tr>
               </thead>
               <tbody>{filtered.map((row: any, i: number) => <tr key={`${row.timestamp}-${i}`} className="border-b border-gray-100 dark:border-gray-800">
-                <td className="px-4 py-2 text-gray-900 dark:text-gray-100" title={formatKigali(row.timestamp)}>{formatKigaliRelative(row.timestamp)}</td>
-                <td className="px-4 py-2 text-gray-900 dark:text-gray-100">{row.host}</td>
-                <td className="px-4 py-2 text-gray-900 dark:text-gray-100">{row.username}</td>
+                <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={formatKigali(row.timestamp)}>{formatKigali(row.timestamp)}</span></td>
+                <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={row.host}>{row.host}</span></td>
+                <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={row.username}>{row.username}</span></td>
                 <td className="px-4 py-2"><ActivityBadge activity={row.activity} /></td>
-                <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span title={row.path}>{row.file || row.path || '-'}</span></td>
-                <td className="px-4 py-2 text-gray-600 dark:text-gray-400">-</td>
+                <td className="px-4 py-2 text-gray-900 dark:text-gray-100"><span className="uba-cell" title={row.path || row.file || '-'}>{row.path || row.file || '-'}</span></td>
+                <td className="px-4 py-2 text-gray-600 dark:text-gray-400"><span className="uba-cell" title="File size not captured by Windows audit logs">-</span></td>
                 <td className="px-4 py-2"><SeverityBadge severity={row.severity} /></td>
-                <td className="px-4 py-2 text-gray-600 dark:text-gray-400">{row.event_id}</td>
+                <td className="px-4 py-2 text-gray-600 dark:text-gray-400"><button className="rounded border border-gray-300 p-1 dark:border-gray-600" onClick={() => setDetail(row)}><Eye size={15} /></button></td>
               </tr>)}</tbody>
             </table>
           </div>
         )}
       </section>
+      {detail && (
+        <div className="fixed inset-y-0 right-0 z-40 w-full max-w-2xl overflow-auto border-l border-gray-200 bg-white p-4 shadow-2xl dark:border-gray-700 dark:bg-gray-900">
+          <div className="mb-4 flex items-center justify-between">
+            <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">File Event Details</h2>
+            <button className="rounded p-1 hover:bg-gray-100 dark:hover:bg-gray-800" onClick={() => setDetail(null)}><X size={18} /></button>
+          </div>
+          <div className="grid gap-3 text-sm text-gray-700 dark:text-gray-300">
+            <Detail label="Time" value={formatKigali(detail.timestamp)} />
+            <Detail label="Host" value={detail.host} />
+            <Detail label="User" value={detail.username} />
+            <Detail label="Activity" value={detail.file_action || detail.activity} />
+            <Detail label="File" value={detail.file} />
+            <Detail label="Path" value={detail.path} />
+            <Detail label="Folder" value={detail.folder} />
+            <Detail label="Description" value={detail.description} />
+            <Detail label="Explanation" value={detail.explanation} />
+          </div>
+          <pre className="mt-4 overflow-auto rounded bg-gray-50 p-3 text-xs text-gray-700 dark:bg-gray-800 dark:text-gray-300">{JSON.stringify(detail.raw || detail, null, 2)}</pre>
+        </div>
+      )}
     </div>
   );
 }
 
 function Card({ label, value, onClick }: { label: string; value: number; onClick?: () => void }) {
   return <button type="button" onClick={onClick} className="rounded-md border border-gray-200 bg-white p-4 text-left dark:border-gray-700 dark:bg-gray-900"><div className="text-xs text-gray-600 dark:text-gray-400">{label}</div><div className="mt-2 text-xl font-semibold text-gray-900 dark:text-gray-100">{value.toLocaleString()}</div></button>;
+}
+
+function Detail({ label, value }: { label: string; value?: string | null }) {
+  if (!value) return null;
+  return <div><div className="text-xs font-semibold uppercase text-gray-500 dark:text-gray-400">{label}</div><div className="mt-1 break-all">{value}</div></div>;
 }

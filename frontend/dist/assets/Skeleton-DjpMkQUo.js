@@ -1,0 +1,1 @@
+import{a3 as e}from"./index-wAGMCd9z.js";function r({className:a="h-20"}){return e.jsx("div",{className:`animate-pulse rounded-md bg-slate-200 dark:bg-slate-800 ${a}`})}function o({rows:a=8}){return e.jsx("div",{className:"space-y-2",children:Array.from({length:a}).map((t,s)=>e.jsx(r,{className:"h-10"},s))})}export{r as S,o as a};

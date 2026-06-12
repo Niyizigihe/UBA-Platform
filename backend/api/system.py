@@ -6,8 +6,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from config import get_settings
+from core.es_utils import healthy_index_pattern
 from core.event_translator import translate_event
-from core.time_utils import parse_any_datetime, utc_now
+from core.time_utils import make_aware, parse_any_datetime, utc_now
 from dependencies import get_es, get_mongo
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -37,14 +38,27 @@ def host_filter(host: str | None) -> dict | None:
 async def status(es: Annotated[AsyncElasticsearch, Depends(get_es)], mongo: Annotated[AsyncIOMotorDatabase, Depends(get_mongo)]) -> dict:
     health = await es.cluster.health()
     info = await es.info()
-    latest = await es.search(index=get_settings().es_index_pattern, query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-30d"}}}]}}, size=1, sort=[{"@timestamp": "desc"}], source_includes=["@timestamp"])
-    count = await es.count(index=get_settings().es_index_pattern, query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-24h"}}}]}})
+    index = await healthy_index_pattern(es, get_settings().es_index_pattern)
+    latest = await es.search(index=index, query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-30d"}}}]}}, size=1, sort=[{"@timestamp": "desc"}], source_includes=["@timestamp"])
+    count = await es.count(index=index, query={"bool": {"filter": [{"range": {"@timestamp": {"gte": "now-24h"}}}]}})
     mongo_stats = await mongo.command("dbStats")
+    browser_latest = await mongo.browser_history.find_one({}, sort=[("visited_at", -1)])
+    browser_today = await mongo.browser_history.count_documents({"visited_at": {"$gte": utc_now() - timedelta(hours=24)}})
+    es_latest = parse_any_datetime(latest["hits"]["hits"][0]["_source"].get("@timestamp")) if latest["hits"]["hits"] else None
+    browser_latest_ts = make_aware(browser_latest.get("visited_at")) if browser_latest else None
+    latest_received = max([value for value in (es_latest, browser_latest_ts) if value], default=None)
     return {
         "elasticsearch": {"status": health.get("status"), "version": info.get("version", {}).get("number"), "cluster": health.get("cluster_name")},
         "mongodb": {"ok": True, "db_size": mongo_stats.get("dataSize")},
         "backend": {"ok": True, "uptime_seconds": int((utc_now() - STARTED_AT).total_seconds())},
-        "ingestion": {"events_today": count["count"], "last_event_received": latest["hits"]["hits"][0]["_source"].get("@timestamp") if latest["hits"]["hits"] else None},
+        "ingestion": {
+            "events_today": int(count["count"]) + int(browser_today),
+            "es_events_today": int(count["count"]),
+            "browser_history_today": int(browser_today),
+            "last_event_received": latest_received,
+            "last_es_event_received": es_latest,
+            "last_browser_history_received": browser_latest_ts,
+        },
     }
 
 
